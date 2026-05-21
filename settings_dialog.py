@@ -1,4 +1,3 @@
-import os
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QCheckBox, QGroupBox,
@@ -160,10 +159,10 @@ class SettingsDialog(QDialog):
 
         # CABEÇALHO
         header_layout = QVBoxLayout()
-        lbl_title = QLabel("Correção e Exportação")
+        lbl_title = QLabel("Otimização de Exportação")
         lbl_title.setObjectName("HeaderTitle")
 
-        lbl_subtitle = QLabel("Ajuste sua configuração para exportação da mídia.")
+        lbl_subtitle = QLabel("Defina redimensionamento e qualidade para os arquivos exportados.")
         lbl_subtitle.setObjectName("HeaderSubtitle")
         lbl_subtitle.setWordWrap(True)
 
@@ -187,13 +186,9 @@ class SettingsDialog(QDialog):
         line_2.setFrameShadow(QFrame.Sunken)
         main_layout.addWidget(line_2)
 
-        # --- SEÇÃO 2: AJUSTES E CORREÇÕES (ImageMagick) ---
+        # --- SEÇÃO 2: OTIMIZAÇÃO DA EXPORTAÇÃO ---
 
-        # 1. Correção Automática
-        self.chk_full_auto = QCheckBox("Correção e ajustes automáticos de imagem")
-        main_layout.addWidget(self.chk_full_auto)
-
-        # 2. Redimensionar
+        # 1. Redimensionar
         row_resize = QHBoxLayout()
         self.chk_resize = QCheckBox("Redimensionar o lado maior do arquivo:")
         self.chk_resize.toggled.connect(self.on_resize_toggled)
@@ -210,7 +205,7 @@ class SettingsDialog(QDialog):
 
         main_layout.addLayout(row_resize)
 
-        # 3. Qualidade
+        # 2. Qualidade
         row_quality = QHBoxLayout()
         self.chk_quality = QCheckBox("Definir qualidade JPG/HEIC:")
         self.chk_quality.toggled.connect(self.on_quality_toggled)
@@ -270,17 +265,13 @@ class SettingsDialog(QDialog):
         # 1. Datação Automática
         is_auto_date = self.settings.value("auto_date", False, type=bool)
         self.chk_auto_date.setChecked(is_auto_date)
-        
-        # 2. Auto Correção
-        is_full_auto = self.settings.value("full_auto", False, type=bool)
-        self.chk_full_auto.setChecked(is_full_auto)
-        
-        # 3. Resize
+
+        # 2. Resize
         has_resize = self.settings.value("use_resize", False, type=bool)
         self.chk_resize.setChecked(has_resize)
         self.spin_resize.setValue(self.settings.value("resize_value", 1920, type=int))
 
-        # 4. Qualidade
+        # 3. Qualidade
         has_quality = self.settings.value("use_quality", False, type=bool)
         self.chk_quality.setChecked(has_quality)
         self.spin_quality.setValue(self.settings.value("quality_value", 75, type=int))
@@ -289,15 +280,12 @@ class SettingsDialog(QDialog):
     def save_and_close(self):
         # 1. Datação Automática
         self.settings.setValue("auto_date", self.chk_auto_date.isChecked())
-        
-        # 2. Auto Correção
-        self.settings.setValue("full_auto", self.chk_full_auto.isChecked())
-        
-        # 3. Resize
+
+        # 2. Resize
         self.settings.setValue("use_resize", self.chk_resize.isChecked())
         self.settings.setValue("resize_value", self.spin_resize.value())
 
-        # 4. Qualidade
+        # 3. Qualidade
         self.settings.setValue("use_quality", self.chk_quality.isChecked())
         self.settings.setValue("quality_value", self.spin_quality.value())
 

@@ -1,6 +1,6 @@
 from PySide6.QtWidgets import QGraphicsView, QGraphicsScene, QGraphicsPixmapItem, QFrame, QPushButton
 from PySide6.QtCore import Qt, QRectF, Signal, QObject
-from PySide6.QtGui import QPixmap, QPainter, QWheelEvent, QCursor
+from PySide6.QtGui import QPixmap, QPainter, QWheelEvent, QCursor, QColor, QFont
 
 class ZoomablePreviewSignals(QObject):
     """Sinais para comunicar as mudanças de tamanho do viewport."""
@@ -28,6 +28,13 @@ class ZoomablePreview(QGraphicsView):
         
         self.pixmap_item = QGraphicsPixmapItem()
         self.scene.addItem(self.pixmap_item)
+        self.text_item = self.scene.addText("")
+        self.text_item.setDefaultTextColor(QColor("#bdc3c7"))
+        text_font = QFont("Arial", 13)
+        text_font.setBold(True)
+        self.text_item.setFont(text_font)
+        self.text_item.setZValue(10)
+        self.text_item.hide()
         self.current_pixmap = None
         self._is_zoomed = False
 
@@ -77,6 +84,7 @@ class ZoomablePreview(QGraphicsView):
         self.current_pixmap = pixmap
         self._is_zoomed = False
         self.resetTransform()
+        self.text_item.hide()
         self.pixmap_item.setPixmap(pixmap)
         rect = QRectF(pixmap.rect())
         self.scene.setSceneRect(rect)
@@ -88,13 +96,39 @@ class ZoomablePreview(QGraphicsView):
         self.btn_minus.hide()
 
     def clear(self):
+        self._is_zoomed = False
+        self.resetTransform()
         self.pixmap_item.setPixmap(QPixmap())
         self.current_pixmap = None
+        self.text_item.hide()
+        self.setDragMode(QGraphicsView.NoDrag)
         self.btn_plus.hide()
         self.btn_minus.hide()
 
     def setText(self, text):
-        if text: self.clear()
+        if not text:
+            self.text_item.hide()
+            return
+
+        self._is_zoomed = False
+        self.resetTransform()
+        self.pixmap_item.setPixmap(QPixmap())
+        self.current_pixmap = None
+        self.setDragMode(QGraphicsView.NoDrag)
+        self.text_item.setPlainText(text)
+        self.text_item.show()
+        self._center_text()
+
+    def _center_text(self):
+        if not self.text_item.isVisible():
+            return
+
+        center = self.mapToScene(self.viewport().rect().center())
+        text_rect = self.text_item.boundingRect()
+        self.text_item.setPos(
+            center.x() - text_rect.width() / 2,
+            center.y() - text_rect.height() / 2,
+        )
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -102,6 +136,7 @@ class ZoomablePreview(QGraphicsView):
         # 1. Manter o ajuste de visualização (se não estiver em zoom)
         if not self._is_zoomed and self.current_pixmap:
             self.fitInView(self.pixmap_item, Qt.KeepAspectRatio)
+        self._center_text()
             
         # 2. Notificar a nova área disponível para o CullingApp
         viewport_rect = self.viewport().rect()

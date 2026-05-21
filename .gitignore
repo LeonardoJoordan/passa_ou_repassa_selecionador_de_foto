@@ -12,3 +12,10 @@ culling.dist
 culling.build
 culling.onefile-build
 culling.exe
+culling.bin
+.flatpak-builder/
+build-dir/
+repo/
+*.flatpak
+.codex
+.agents

@@ -1,13 +1,12 @@
 import sys
 import os
-import shutil
-import numpy as np
 import export_manager
 import datetime
+import time
 from image_viewer import ZoomablePreview
 from selector import ImageSelector
 from collections import OrderedDict
-from image_loader import ImageLoaderWorker
+from image_loader import ImageLoaderWorker, RAW_EXTENSIONS
 from settings_dialog import SettingsDialog
 from PySide6.QtWidgets import (QApplication, QMainWindow, QListWidget, QListWidgetItem, 
                                QVBoxLayout, QWidget, QLabel, QPushButton, QFileDialog, 
@@ -68,7 +67,7 @@ class CopyWorker(QThread):
 
     def __init__(self, items, dest_folder, settings):
         super().__init__()
-        self.items = items # Dicionário {caminho: nota}
+        self.items = dict(items) # Dicionário {caminho: nota}
         self.dest_folder = dest_folder
         self.settings = settings
 
@@ -80,17 +79,26 @@ class CopyWorker(QThread):
                 os.makedirs(self.dest_folder)
 
             for i, (path, rating) in enumerate(self.items.items(), 1):
-                # --- ALTERAÇÃO AQUI ---
-                # Em vez de shutil.copy2, chamamos o gerente
                 success = export_manager.export_file(path, self.dest_folder, self.settings)
                 
                 if success:
                     count += 1
                     filename = os.path.basename(path)
+                    output_path = export_manager.get_export_destination(path, self.dest_folder)
+                    metadata_ok, metadata_message = export_manager.apply_rating_metadata(
+                        output_path,
+                        rating,
+                        source_path=path,
+                    )
+
+                    if metadata_message:
+                        self.progress_signal.emit(metadata_message)
+                    if not metadata_ok:
+                        self.progress_signal.emit(f"⚠️ Exportado sem estrelas embutidas: {filename}")
+
                     self.progress_signal.emit(f"Processado: {count}/{total} - {filename}")
                 else:
                     self.progress_signal.emit(f"FALHA: {os.path.basename(path)}")
-                # ----------------------
             
             self.finished_signal.emit(count)
             
@@ -107,14 +115,18 @@ class CullingApp(QMainWindow):
         self.setStyleSheet("background-color: #1e1e1e; color: #ecf0f1;") # Tema Base Escuro
         
         # Dados de Estado
+        self.settings = QSettings("LeonardoSoft", "SelecionadorFotos")
         self.current_source_folder = ""
         self.current_dest_base = ""
         self.image_files = []
+        self.image_file_set = set()
         self.selector = ImageSelector()
         self.thumbnails_cache = OrderedDict() # Guarda a imagem LIMPA original (LRU)
-        self.cache_limit = 200 # Limite de imagens em memória RAM
+        self.cache_limit = 2000 # Limite alto para thumbnails pequenas
         self.previews_cache = OrderedDict() # Cache para imagens grandes (720px)
         self.preview_cache_limit = 20       # Limite seguro de 40MB
+        self.rating_double_tap_seconds = 0.25
+        self.last_rating_tap = {"path": None, "rating": None, "time": 0.0}
 
         # --- LAYOUT PRINCIPAL ---
         central_widget = QWidget()
@@ -305,6 +317,8 @@ class CullingApp(QMainWindow):
         self.image_worker.signals.preview_loaded.connect(self.update_preview_slot)
         self.image_worker.start()
 
+        self.restore_saved_dest_base()
+
     def closeEvent(self, event):
         """Garante que a Thread morra ao fechar a janela."""
         try:
@@ -338,6 +352,9 @@ class CullingApp(QMainWindow):
         Recebe a área disponível do preview (QRectF) e notifica o worker 
         sobre o novo tamanho máximo.
         """
+        if not hasattr(self, "image_worker"):
+            return
+
         w = int(rect_f.width())
         h = int(rect_f.height())
 
@@ -420,25 +437,59 @@ class CullingApp(QMainWindow):
             self.load_images(folder)
 
     def select_dest_base(self):
-        folder = QFileDialog.getExistingDirectory(self, "Onde Salvar (Base)")
+        start_folder = self.current_dest_base if self.current_dest_base else ""
+        folder = QFileDialog.getExistingDirectory(self, "Onde Salvar (Base)", start_folder)
         if folder:
             self.current_dest_base = folder
             self.input_dest_base.setText(folder)
+            self.settings.setValue("last_dest_base", folder)
             self.log(f"📁 Destino base definido: {folder}")
+
+    def restore_saved_dest_base(self):
+        folder = self.settings.value("last_dest_base", "", type=str)
+        if not folder:
+            return
+
+        if os.path.isdir(folder):
+            self.current_dest_base = folder
+            self.input_dest_base.setText(folder)
+            self.log(f"📁 Destino base restaurado: {folder}")
+        else:
+            self.log(f"⚠️ Último destino não encontrado: {folder}")
 
     def load_images(self, folder):
         self.filmstrip.clear()
         self.selector.clear()
+        self.reset_last_rating_tap()
         self.thumbnails_cache.clear()
+        self.previews_cache.clear()
+        self.active_filters.clear()
+        self.update_filter_visuals()
         self.preview_frame.clear()
         self.preview_frame.setText("Carregando...")
 
-        extensoes = ('.jpg', '.jpeg', '.png', '.arw', '.cr2', '.nef', '.dng', '.bmp')
+        extensoes = (
+            '.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tif', '.tiff',
+            *RAW_EXTENSIONS,
+        )
+        try:
+            folder_entries = os.listdir(folder)
+        except OSError as e:
+            self.image_files = []
+            self.image_file_set = set()
+            if hasattr(self, "image_worker"):
+                self.image_worker.set_paths([])
+            self.lbl_status.setText("Erro ao ler pasta.")
+            self.log(f"❌ Erro ao ler pasta: {e}")
+            QMessageBox.warning(self, "Ops", f"Não foi possível ler a pasta:\n{e}")
+            return
+
         self.image_files = [
-            os.path.join(folder, f) for f in os.listdir(folder) 
+            os.path.join(folder, f) for f in folder_entries
             if f.lower().endswith(extensoes)
         ]
         self.image_files.sort()
+        self.image_file_set = set(self.image_files)
 
         self.lbl_status.setText(f"{len(self.image_files)} fotos encontradas.")
         
@@ -450,6 +501,9 @@ class CullingApp(QMainWindow):
         self.filmstrip.setFocus()
 
     def add_thumbnail(self, path, pixmap):
+        if path not in self.image_file_set:
+            return
+
         # Gerenciamento do Cache LRU
         if path in self.thumbnails_cache:
             self.thumbnails_cache.move_to_end(path) # Marca como usado recentemente
@@ -467,10 +521,19 @@ class CullingApp(QMainWindow):
         item = QListWidgetItem(os.path.basename(path))
         item.setIcon(QIcon(pixmap))
         item.setData(Qt.UserRole, path)
+        if self.active_filters and rating_atual not in self.active_filters:
+            item.setHidden(True)
         self.filmstrip.addItem(item)
+
+        if self.filmstrip.currentItem() is None and not item.isHidden():
+            self.filmstrip.setCurrentItem(item)
+            self.filmstrip.setFocus()
 
     def update_preview_slot(self, path, pixmap):
         """Recebe a imagem grande carregada pelo Worker e exibe."""
+        if path not in self.image_file_set:
+            return
+
         # 1. Guarda no Cache LRU
         if path in self.previews_cache:
             self.previews_cache.move_to_end(path)
@@ -567,17 +630,26 @@ class CullingApp(QMainWindow):
         if key_char not in valid_keys:
             return False  # Não é tecla de nota, deixa o Qt lidar (ex: setas)
 
+        if event.isAutoRepeat():
+            return True
+
         current_item = self.filmstrip.currentItem()
         if not current_item:
             return False
 
         path = current_item.data(Qt.UserRole)
         novo_rating = valid_keys[key_char]
+        now = time.monotonic()
 
-        # --- LÓGICA DE TOGGLE (Apertar a mesma tecla remove a nota) ---
+        # --- LÓGICA DE TOGGLE (duplo toque rápido na mesma nota remove) ---
         rating_atual = self.selector.get_rating(path)
-        if novo_rating == rating_atual and novo_rating != 0:
+        if novo_rating == 0:
+            self.reset_last_rating_tap()
+        elif novo_rating == rating_atual and self.is_rating_double_tap(path, novo_rating, now):
             novo_rating = 0 # Desmarca
+            self.reset_last_rating_tap()
+        else:
+            self.last_rating_tap = {"path": path, "rating": novo_rating, "time": now}
         # -------------------------------------------------------------
 
         # 1. Atualiza Lógica (Selector)
@@ -595,6 +667,16 @@ class CullingApp(QMainWindow):
         self.update_filter_visuals()
         
         return True # Confirmamos que tratamos o evento
+
+    def is_rating_double_tap(self, path, rating, now):
+        return (
+            self.last_rating_tap["path"] == path
+            and self.last_rating_tap["rating"] == rating
+            and now - self.last_rating_tap["time"] <= self.rating_double_tap_seconds
+        )
+
+    def reset_last_rating_tap(self):
+        self.last_rating_tap = {"path": None, "rating": None, "time": 0.0}
     
     def toggle_zoom_logic(self):
         item = self.filmstrip.currentItem()
@@ -693,6 +775,8 @@ class CullingApp(QMainWindow):
         if not self.active_filters:
             for i in range(count):
                 self.filmstrip.item(i).setHidden(False)
+            if self.filmstrip.currentItem() is None and count > 0:
+                self.select_first_visible_item()
             return
 
         # Filtra item por item
@@ -704,6 +788,22 @@ class CullingApp(QMainWindow):
             # Se a nota estiver no conjunto, mostra. Senão, esconde.
             should_show = rating in self.active_filters
             item.setHidden(not should_show)
+
+        current = self.filmstrip.currentItem()
+        if current is None or current.isHidden():
+            self.select_first_visible_item()
+
+    def select_first_visible_item(self):
+        """Seleciona o primeiro item visível da fita, se existir."""
+        for i in range(self.filmstrip.count()):
+            item = self.filmstrip.item(i)
+            if not item.isHidden():
+                self.filmstrip.setCurrentItem(item)
+                return True
+
+        self.preview_frame.clear()
+        self.lbl_status.setText("Nenhuma foto no filtro atual.")
+        return False
 
     def export_files(self):
         # 1. Recupera TUDO que tem nota
@@ -719,9 +819,16 @@ class CullingApp(QMainWindow):
             }
         else:
             # Se o filtro estiver vazio (Modo "Tudo"), exporta tudo que tem nota
-            selected_items = all_rated_items
+            selected_items = dict(all_rated_items)
 
         # 3. Validações Padrão
+        if not selected_items:
+            if self.active_filters:
+                QMessageBox.warning(self, "Ops", "Nenhuma foto classificada corresponde ao filtro ativo.")
+            else:
+                QMessageBox.warning(self, "Ops", "Classifique pelo menos uma foto antes de exportar.")
+            return
+
         if not self.current_dest_base:
             QMessageBox.warning(self, "Ops", "Selecione a Pasta de Saída!")
             return
@@ -755,31 +862,37 @@ class CullingApp(QMainWindow):
         self.btn_export.setText("⏳ PROCESSANDO...")
         self.log(f"🚀 Iniciando processamento para: {final_path}")
 
-        # --- NOVA LÓGICA DE CAPTURA DE SETTINGS ---
-        # --- LÓGICA AUTOMÁTICA DE MOTOR ---
+        # --- CAPTURA DE SETTINGS DE EXPORTAÇÃO ---
         qs = QSettings("LeonardoSoft", "SelecionadorFotos")
-        
-        full_auto = qs.value("full_auto", False, type=bool)
+
         use_resize = qs.value("use_resize", False, type=bool)
         use_quality = qs.value("use_quality", False, type=bool)
-        
-        # DECISÃO: Se tiver QUALQUER ajuste ativado, usamos o ImageMagick.
-        # Caso contrário, usamos '[ Sem edição ]' para cópia rápida.
-        if full_auto or use_resize or use_quality:
-            engine_name = "ImageMagick"
-        else:
-            engine_name = "[ Sem edição ]"
 
         settings_dict = {
-            "engine_name": engine_name,
-            "full_auto": full_auto,
             "use_resize": use_resize,
             "resize_value": qs.value("resize_value", 1920, type=int),
             "use_quality": use_quality,
             "quality_value": qs.value("quality_value", 75, type=int),
         }
-        
-        self.log(f"⚙️ Modo de Exportação: {engine_name}")
+
+        if use_resize or use_quality:
+            if export_manager.can_optimize_images():
+                self.log("⚙️ Modo de Exportação: Otimização (resize/qualidade)")
+            else:
+                self.log("⚠️ Pillow indisponível; usando cópia simples sem otimização.")
+                QMessageBox.warning(
+                    self,
+                    "Otimização indisponível",
+                    "Pillow não está instalado neste ambiente. "
+                    "Os arquivos serão copiados sem redimensionar ou alterar qualidade."
+                )
+        else:
+            self.log("⚙️ Modo de Exportação: Cópia simples")
+
+        if export_manager.can_embed_ratings():
+            self.log("⭐ Metadados: ExifTool detectado; estrelas serão gravadas nos arquivos compatíveis.")
+        else:
+            self.log("⚠️ Metadados: ExifTool não encontrado; RAW ainda gera XMP sidecar.")
         # ----------------------------------
 
         # Passamos o dicionário para o Worker

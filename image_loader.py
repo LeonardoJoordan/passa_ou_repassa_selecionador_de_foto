@@ -1,7 +1,14 @@
 import os
-import rawpy
 from PySide6.QtCore import QThread, Signal, QObject, QSize, QMutex, QWaitCondition, Qt
 from PySide6.QtGui import QImageReader, QPixmap, QImage
+
+try:
+    import rawpy
+except ImportError:
+    rawpy = None
+
+
+RAW_EXTENSIONS = ('.arw', '.cr2', '.nef', '.dng', '.orf')
 
 class LoaderSignals(QObject):
     # Sinais para comunicar com a interface (Main Thread)
@@ -12,13 +19,14 @@ class ImageLoaderWorker(QThread):
     def __init__(self):
         super().__init__()
         self.signals = LoaderSignals()
+        self._raw_warning_shown = False
         
         # --- CONFIGURAÇÕES DE PERFORMANCE (O SEGREDO) ---
         self.thumb_size = QSize(160, 120)  # Tamanho nativo EXIF comum
         self.preview_size = QSize(720, 720) # Limite definido por você
         
         # Buffer (Janela Deslizante)
-        self.buffer_range = (15, 30) # (Atrás, Frente)
+        self.buffer_range = (50, 100) # (Atrás, Frente)
         self.loaded_thumbs = set()   # Rastrea o que já carregamos para não repetir
         
         # Estado
@@ -103,7 +111,7 @@ class ImageLoaderWorker(QThread):
             # 3. Prioridade Média: Thumbnails da Janela Deslizante
             # Calcula a janela: [start ... index ... end]
             start = max(0, index - self.buffer_range[0])
-            end = min(len(paths), index + self.buffer_range[1])
+            end = min(len(paths), index + self.buffer_range[1] + 1)
 
             # Carrega thumbnails que faltam nessa janela
             for i in range(start, end):
@@ -117,6 +125,12 @@ class ImageLoaderWorker(QThread):
 
     def _extract_raw_preview(self, path):
         """Usa o rawpy para extrair o JPEG embutido sem processar o RAW."""
+        if rawpy is None:
+            if not self._raw_warning_shown:
+                print("Aviso: rawpy não está instalado; arquivos RAW não terão preview dedicado.")
+                self._raw_warning_shown = True
+            return None
+
         try:
             with rawpy.imread(path) as raw:
                 # Tenta extrair a thumbnail (geralmente é o preview Full HD embutido)
@@ -136,7 +150,7 @@ class ImageLoaderWorker(QThread):
         try:
             img = None
             # SE FOR RAW: Usa a técnica do Photo Mechanic (rawpy)
-            if path.lower().endswith(('.arw', '.cr2', '.nef', '.dng', '.orf')):
+            if path.lower().endswith(RAW_EXTENSIONS):
                 img = self._extract_raw_preview(path)
                 
                 # Se conseguiu ler o RAW, redimensiona para o tamanho de preview
@@ -167,7 +181,7 @@ class ImageLoaderWorker(QThread):
         try:
             img = None
             # SE FOR RAW
-            if path.lower().endswith(('.arw', '.cr2', '.nef', '.dng', '.orf')):
+            if path.lower().endswith(RAW_EXTENSIONS):
                 img = self._extract_raw_preview(path)
                 
                 if img and not img.isNull():
@@ -200,7 +214,7 @@ class ImageLoaderWorker(QThread):
         try:
             img = None
             # 1. Tenta RAW
-            if path.lower().endswith(('.arw', '.cr2', '.nef', '.dng', '.orf')):
+            if path.lower().endswith(RAW_EXTENSIONS):
                 img = self._extract_raw_preview(path)
                 # Nota: Não redimensionamos aqui!
             

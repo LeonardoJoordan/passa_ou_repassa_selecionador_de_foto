@@ -1,0 +1,119 @@
+app-id: com.leobelisario.PassaOuRepassaSelecionador
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.gnome.Sdk
+command: passa-ou-repassa-selecionador
+appstream-compose: false
+
+build-options:
+  build-args:
+    - --share=network
+
+finish-args:
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+  - --filesystem=home
+  - --filesystem=/media
+  - --filesystem=/run/media
+
+modules:
+  - name: exiftool
+    buildsystem: simple
+    build-commands:
+      - mkdir -p /app/bin /app/lib /app/share/exiftool
+      - cp -a /usr/bin/perl /usr/bin/perl5.* /app/bin/
+      - cp -a /usr/lib/perl5 /app/lib/
+      - if [ -d /usr/share/perl5 ]; then cp -a /usr/share/perl5 /app/share/; fi
+      - cp -a exiftool lib /app/share/exiftool/
+      - chmod +x /app/share/exiftool/exiftool
+      - |
+        cat << 'EOF' > /app/bin/exiftool
+        #!/bin/sh
+        PERL5LIB="/app/share/exiftool/lib${PERL5LIB:+:$PERL5LIB}"
+
+        for dir in \
+          /app/lib/perl5 \
+          /app/lib/perl5/site_perl \
+          /app/lib/perl5/site_perl/* \
+          /app/lib/perl5/* \
+          /app/lib/perl5/*/*-linux \
+          /app/share/perl5
+        do
+          if [ -d "$dir" ]; then
+            PERL5LIB="$dir:$PERL5LIB"
+          fi
+        done
+        export PERL5LIB
+
+        for dir in /app/lib/perl5/*/*-linux/CORE; do
+          if [ -d "$dir" ]; then
+            export LD_LIBRARY_PATH="$dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            break
+          fi
+        done
+
+        exec /app/bin/perl /app/share/exiftool/exiftool "$@"
+        EOF
+      - chmod +x /app/bin/exiftool
+      - /app/bin/exiftool -ver
+    sources:
+      - type: archive
+        url: https://downloads.sourceforge.net/project/exiftool/Image-ExifTool-13.58.tar.gz
+        sha256: c84fb6b613a480a638225d44979bf44cd2f91c92b79f4d2aa43773c89fa4199e
+
+  - name: python-dependencies
+    buildsystem: simple
+    build-commands:
+      - pip3 install --prefix=/app --no-cache-dir -r requirements.txt
+    sources:
+      - type: file
+        path: requirements.txt
+
+  - name: passa-ou-repassa-selecionador
+    buildsystem: simple
+    build-commands:
+      - mkdir -p /app/share/passa-ou-repassa-selecionador
+      - install -Dm755 run.sh /app/bin/passa-ou-repassa-selecionador
+      - install -Dm644 culling.py /app/share/passa-ou-repassa-selecionador/culling.py
+      - install -Dm644 export_manager.py /app/share/passa-ou-repassa-selecionador/export_manager.py
+      - install -Dm644 image_loader.py /app/share/passa-ou-repassa-selecionador/image_loader.py
+      - install -Dm644 image_viewer.py /app/share/passa-ou-repassa-selecionador/image_viewer.py
+      - install -Dm644 selector.py /app/share/passa-ou-repassa-selecionador/selector.py
+      - install -Dm644 settings_dialog.py /app/share/passa-ou-repassa-selecionador/settings_dialog.py
+      - install -Dm644 com.leobelisario.PassaOuRepassaSelecionador.desktop /app/share/applications/com.leobelisario.PassaOuRepassaSelecionador.desktop
+      - install -Dm644 com.leobelisario.PassaOuRepassaSelecionador.metainfo.xml /app/share/metainfo/com.leobelisario.PassaOuRepassaSelecionador.metainfo.xml
+      - install -Dm644 com.leobelisario.PassaOuRepassaSelecionador.png /app/share/icons/hicolor/256x256/apps/com.leobelisario.PassaOuRepassaSelecionador.png
+    sources:
+      - type: file
+        path: culling.py
+      - type: file
+        path: export_manager.py
+      - type: file
+        path: image_loader.py
+      - type: file
+        path: image_viewer.py
+      - type: file
+        path: selector.py
+      - type: file
+        path: settings_dialog.py
+      - type: file
+        path: flatpak/run.sh
+      - type: file
+        path: flatpak/com.leobelisario.PassaOuRepassaSelecionador.desktop
+      - type: file
+        path: flatpak/com.leobelisario.PassaOuRepassaSelecionador.metainfo.xml
+      - type: file
+        path: flatpak/com.leobelisario.PassaOuRepassaSelecionador.png
+
+# Build local:
+#   flatpak-builder --repo=repo --force-clean build-dir com.leobelisario.PassaOuRepassaSelecionador.yaml
+#   flatpak build-bundle repo PassaOuRepassaSelecionador.flatpak com.leobelisario.PassaOuRepassaSelecionador
+#   flatpak install --user --reinstall PassaOuRepassaSelecionador.flatpak
+#
+# Se o ambiente nao tiver FUSE disponivel, adicione --disable-rofiles-fuse:
+#   flatpak-builder --disable-rofiles-fuse --repo=repo --force-clean build-dir com.leobelisario.PassaOuRepassaSelecionador.yaml
+#
+# Tudo em uma linha:
+#   flatpak-builder --repo=repo --force-clean build-dir com.leobelisario.PassaOuRepassaSelecionador.yaml && flatpak build-bundle repo PassaOuRepassaSelecionador.flatpak com.leobelisario.PassaOuRepassaSelecionador && flatpak install --user --reinstall PassaOuRepassaSelecionador.flatpak

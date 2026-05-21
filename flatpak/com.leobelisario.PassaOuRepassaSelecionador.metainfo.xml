@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.leobelisario.PassaOuRepassaSelecionador</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <name>Selecionador de Fotos</name>
+  <summary>Seleciona, classifica e exporta fotos</summary>
+  <description>
+    <p>Aplicativo para escolher fotos, marcar notas, filtrar selecoes e exportar arquivos classificados.</p>
+  </description>
+  <launchable type="desktop-id">com.leobelisario.PassaOuRepassaSelecionador.desktop</launchable>
+  <categories>
+    <category>Graphics</category>
+    <category>Photography</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="1.0" date="2026-05-21"/>
+  </releases>
+</component>

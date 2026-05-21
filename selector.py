@@ -20,7 +20,7 @@ class ImageSelector:
 
     def get_selected_items(self):
         """Retorna o dicionário completo para exportação."""
-        return self._ratings
+        return dict(self._ratings)
 
     def clear(self):
         self._ratings.clear()

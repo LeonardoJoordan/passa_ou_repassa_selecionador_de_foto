@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Selecionador de Fotos
+Comment=Seleciona, classifica e exporta fotos
+Exec=passa-ou-repassa-selecionador
+Icon=com.leobelisario.PassaOuRepassaSelecionador
+Terminal=false
+Type=Application
+Categories=Graphics;Photography;Qt;
+StartupNotify=true
