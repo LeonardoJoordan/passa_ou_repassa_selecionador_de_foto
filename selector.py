@@ -22,6 +22,9 @@ class ImageSelector:
         """Retorna o dicionário completo para exportação."""
         return dict(self._ratings)
 
+    def has_ratings(self):
+        return bool(self._ratings)
+
     def clear(self):
         self._ratings.clear()
 

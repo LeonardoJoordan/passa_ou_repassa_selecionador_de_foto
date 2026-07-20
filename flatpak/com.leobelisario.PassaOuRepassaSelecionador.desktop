@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=Selecionador de Fotos
-Comment=Seleciona, classifica e exporta fotos
+Comment=Seleciona, classifica e converte fotos para JPEG
 Exec=passa-ou-repassa-selecionador
 Icon=com.leobelisario.PassaOuRepassaSelecionador
 Terminal=false

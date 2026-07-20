@@ -24,3 +24,10 @@ Notas:
 
 - O manifesto libera `home`, `/media` e `/run/media`, porque o app precisa escolher pasta de origem e destino.
 - O ExifTool e um runtime Perl minimo sao empacotados dentro de `/app`, entao as estrelas embutidas em JPG/TIFF funcionam dentro do sandbox sem depender do host.
+- Toda foto selecionada e convertida para `.jpeg`, inclusive RAWs suportados pelo rawpy.
+- Metadados compativeis sao copiados com ExifTool, e sidecars XMP existentes acompanham o JPEG exportado.
+- A datacao da pasta solicita uma unica data para a nomenclatura e sugere a ultima modificacao mais antiga entre os arquivos selecionados.
+- Para classificar em sequencia, mantenha uma tecla de `0` a `5` pressionada e segure uma seta; cada fotografia visitada recebe a nota ativa.
+- A ultima pasta de entrada e a ultima pasta de saida sao restauradas na inicializacao quando ainda existem.
+- A opcao `Incluir subpastas` alterna entre ler somente a pasta escolhida ou percorrer toda a sua arvore, e tambem e lembrada entre execucoes.
+- Ao exportar sem nenhuma classificacao, o aplicativo oferece exportar todas as imagens carregadas ou voltar para realizar a selecao.

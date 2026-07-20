@@ -1,9 +1,8 @@
-app-id: com.leobelisario.PassaOuRepassaSelecionador
+id: com.leobelisario.PassaOuRepassaSelecionador
 runtime: org.gnome.Platform
 runtime-version: '47'
 sdk: org.gnome.Sdk
 command: passa-ou-repassa-selecionador
-appstream-compose: false
 
 build-options:
   build-args:
@@ -14,8 +13,10 @@ finish-args:
   - --socket=fallback-x11
   - --socket=wayland
   - --device=dri
+  # O aplicativo lê cartões de memória e exporta as fotos escolhidas pelo usuário.
   - --filesystem=home
   - --filesystem=/media
+  - --filesystem=/mnt
   - --filesystem=/run/media
 
 modules:
@@ -74,14 +75,20 @@ modules:
   - name: passa-ou-repassa-selecionador
     buildsystem: simple
     build-commands:
-      - mkdir -p /app/share/passa-ou-repassa-selecionador
+      - install -d /app/share/passa-ou-repassa-selecionador
       - install -Dm755 run.sh /app/bin/passa-ou-repassa-selecionador
       - install -Dm644 culling.py /app/share/passa-ou-repassa-selecionador/culling.py
-      - install -Dm644 export_manager.py /app/share/passa-ou-repassa-selecionador/export_manager.py
+      - install -Dm644 app_controller.py /app/share/passa-ou-repassa-selecionador/app_controller.py
+      - install -Dm644 cache_utils.py /app/share/passa-ou-repassa-selecionador/cache_utils.py
+      - install -Dm644 export_service.py /app/share/passa-ou-repassa-selecionador/export_service.py
+      - install -Dm644 formats.py /app/share/passa-ou-repassa-selecionador/formats.py
       - install -Dm644 image_loader.py /app/share/passa-ou-repassa-selecionador/image_loader.py
       - install -Dm644 image_viewer.py /app/share/passa-ou-repassa-selecionador/image_viewer.py
+      - install -Dm644 main_window.py /app/share/passa-ou-repassa-selecionador/main_window.py
       - install -Dm644 selector.py /app/share/passa-ou-repassa-selecionador/selector.py
       - install -Dm644 settings_dialog.py /app/share/passa-ou-repassa-selecionador/settings_dialog.py
+      - install -Dm644 ui_components.py /app/share/passa-ou-repassa-selecionador/ui_components.py
+      - install -Dm644 workers.py /app/share/passa-ou-repassa-selecionador/workers.py
       - install -Dm644 com.leobelisario.PassaOuRepassaSelecionador.desktop /app/share/applications/com.leobelisario.PassaOuRepassaSelecionador.desktop
       - install -Dm644 com.leobelisario.PassaOuRepassaSelecionador.metainfo.xml /app/share/metainfo/com.leobelisario.PassaOuRepassaSelecionador.metainfo.xml
       - install -Dm644 com.leobelisario.PassaOuRepassaSelecionador.png /app/share/icons/hicolor/256x256/apps/com.leobelisario.PassaOuRepassaSelecionador.png
@@ -89,15 +96,27 @@ modules:
       - type: file
         path: culling.py
       - type: file
-        path: export_manager.py
+        path: app_controller.py
+      - type: file
+        path: cache_utils.py
+      - type: file
+        path: export_service.py
+      - type: file
+        path: formats.py
       - type: file
         path: image_loader.py
       - type: file
         path: image_viewer.py
       - type: file
+        path: main_window.py
+      - type: file
         path: selector.py
       - type: file
         path: settings_dialog.py
+      - type: file
+        path: ui_components.py
+      - type: file
+        path: workers.py
       - type: file
         path: flatpak/run.sh
       - type: file
@@ -107,13 +126,7 @@ modules:
       - type: file
         path: flatpak/com.leobelisario.PassaOuRepassaSelecionador.png
 
-# Build local:
-#   flatpak-builder --repo=repo --force-clean build-dir com.leobelisario.PassaOuRepassaSelecionador.yaml
-#   flatpak build-bundle repo PassaOuRepassaSelecionador.flatpak com.leobelisario.PassaOuRepassaSelecionador
-#   flatpak install --user --reinstall PassaOuRepassaSelecionador.flatpak
-#
-# Se o ambiente nao tiver FUSE disponivel, adicione --disable-rofiles-fuse:
-#   flatpak-builder --disable-rofiles-fuse --repo=repo --force-clean build-dir com.leobelisario.PassaOuRepassaSelecionador.yaml
-#
-# Tudo em uma linha:
+# Preparação:
+#   flatpak install flathub org.gnome.Platform//47 org.gnome.Sdk//47
+# Build, bundle e instalação local:
 #   flatpak-builder --repo=repo --force-clean build-dir com.leobelisario.PassaOuRepassaSelecionador.yaml && flatpak build-bundle repo PassaOuRepassaSelecionador.flatpak com.leobelisario.PassaOuRepassaSelecionador && flatpak install --user --reinstall PassaOuRepassaSelecionador.flatpak

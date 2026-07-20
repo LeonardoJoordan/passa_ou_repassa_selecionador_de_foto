@@ -1,9 +1,8 @@
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel,
-    QPushButton, QCheckBox, QGroupBox,
-    QSpinBox, QSpacerItem, QSizePolicy, QFrame
+    QPushButton, QCheckBox, QComboBox, QSpinBox, QFrame
 )
-from PySide6.QtCore import Qt, QSettings
+from PySide6.QtCore import QSettings
 
 class SettingsDialog(QDialog):
     def __init__(self, parent=None):
@@ -162,7 +161,10 @@ class SettingsDialog(QDialog):
         lbl_title = QLabel("Otimização de Exportação")
         lbl_title.setObjectName("HeaderTitle")
 
-        lbl_subtitle = QLabel("Defina redimensionamento e qualidade para os arquivos exportados.")
+        lbl_subtitle = QLabel(
+            "Todos os arquivos serão convertidos para JPEG. "
+            "Defina tamanho, qualidade e tratamento de colisões."
+        )
         lbl_subtitle.setObjectName("HeaderSubtitle")
         lbl_subtitle.setWordWrap(True)
 
@@ -177,7 +179,12 @@ class SettingsDialog(QDialog):
         main_layout.addWidget(line)
         
         # --- SEÇÃO 1: DATAÇÃO DA PASTA ---
-        self.chk_auto_date = QCheckBox("Datação automática da pasta (AA.MM.DD - )")
+        self.chk_auto_date = QCheckBox(
+            "Adicionar uma data ao nome da pasta (AA.MM.DD - )"
+        )
+        self.chk_auto_date.setToolTip(
+            "Pergunta uma única vez qual data deve aparecer no nome da pasta."
+        )
         main_layout.addWidget(self.chk_auto_date)
         
         line_2 = QFrame()
@@ -207,7 +214,7 @@ class SettingsDialog(QDialog):
 
         # 2. Qualidade
         row_quality = QHBoxLayout()
-        self.chk_quality = QCheckBox("Definir qualidade JPG/HEIC:")
+        self.chk_quality = QCheckBox("Definir qualidade JPEG:")
         self.chk_quality.toggled.connect(self.on_quality_toggled)
 
         self.spin_quality = QSpinBox()
@@ -221,6 +228,17 @@ class SettingsDialog(QDialog):
         row_quality.addWidget(self.spin_quality)
 
         main_layout.addLayout(row_quality)
+
+        row_collision = QHBoxLayout()
+        collision_label = QLabel("Quando o arquivo JPEG já existir:")
+        self.combo_collision = QComboBox()
+        self.combo_collision.addItem("Perguntar", "ask")
+        self.combo_collision.addItem("Renomear automaticamente", "rename")
+        self.combo_collision.addItem("Ignorar", "skip")
+        row_collision.addWidget(collision_label)
+        row_collision.addStretch()
+        row_collision.addWidget(self.combo_collision)
+        main_layout.addLayout(row_collision)
         
         line_3 = QFrame()
         line_3.setObjectName("line") # Reusa o estilo claro e sólido
@@ -275,6 +293,10 @@ class SettingsDialog(QDialog):
         has_quality = self.settings.value("use_quality", False, type=bool)
         self.chk_quality.setChecked(has_quality)
         self.spin_quality.setValue(self.settings.value("quality_value", 75, type=int))
+
+        collision_policy = self.settings.value("collision_policy", "ask", type=str)
+        collision_index = self.combo_collision.findData(collision_policy)
+        self.combo_collision.setCurrentIndex(max(0, collision_index))
         
 
     def save_and_close(self):
@@ -288,5 +310,6 @@ class SettingsDialog(QDialog):
         # 3. Qualidade
         self.settings.setValue("use_quality", self.chk_quality.isChecked())
         self.settings.setValue("quality_value", self.spin_quality.value())
+        self.settings.setValue("collision_policy", self.combo_collision.currentData())
 
         self.accept()

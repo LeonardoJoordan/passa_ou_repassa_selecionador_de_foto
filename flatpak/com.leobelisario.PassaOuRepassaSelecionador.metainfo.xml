@@ -3,11 +3,15 @@
   <id>com.leobelisario.PassaOuRepassaSelecionador</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>LicenseRef-proprietary</project_license>
+  <developer id="com.leobelisario">
+    <name>Leonardo Belisario</name>
+  </developer>
   <name>Selecionador de Fotos</name>
-  <summary>Seleciona, classifica e exporta fotos</summary>
+  <summary>Seleciona, classifica e converte fotos para JPEG</summary>
   <description>
-    <p>Aplicativo para escolher fotos, marcar notas, filtrar selecoes e exportar arquivos classificados.</p>
+    <p>Aplicativo para escolher fotos, marcar notas, filtrar selecoes e converter os arquivos classificados para JPEG, incluindo formatos RAW.</p>
   </description>
+  <url type="homepage">https://github.com/LeonardoJoordan/passa_ou_repassa_selecionador_de_foto</url>
   <launchable type="desktop-id">com.leobelisario.PassaOuRepassaSelecionador.desktop</launchable>
   <categories>
     <category>Graphics</category>
@@ -15,6 +19,7 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.1" date="2026-07-20"/>
     <release version="1.0" date="2026-05-21"/>
   </releases>
 </component>
