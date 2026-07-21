@@ -751,6 +751,28 @@ class CullingApp(QMainWindow):
         ordered_paths = [
             path for path in self.controller.image_files if path in selected_items
         ]
+        creation_range = self.controller.folder_creation_date_range(ordered_paths)
+        if creation_range is not None:
+            oldest_date, newest_date = creation_range
+            if oldest_date == newest_date:
+                self.log(
+                    f"📅 Data de criação usada automaticamente no nome "
+                    f"da pasta: {oldest_date.strftime('%d/%m/%Y')}."
+                )
+            else:
+                self.log(
+                    f"📅 Intervalo de criação usado automaticamente no nome "
+                    f"da pasta: {oldest_date.strftime('%d/%m/%Y')} a "
+                    f"{newest_date.strftime('%d/%m/%Y')}."
+                )
+            return (
+                self.controller.folder_date_range_prefix(
+                    oldest_date,
+                    newest_date,
+                )
+                + requested_name
+            )
+
         suggestion = self.controller.folder_date_suggestion(ordered_paths)
         dialog = FolderDateDialog(
             len(ordered_paths),

@@ -57,11 +57,58 @@ class FolderDateWorkflowTests(unittest.TestCase):
                 def selected_date(self):
                     return datetime.date(2025, 4, 9)
 
-            with patch("main_window.FolderDateDialog", FakeDialog):
+            with (
+                patch.object(
+                    self.window.controller,
+                    "folder_creation_date_range",
+                    return_value=None,
+                ),
+                patch("main_window.FolderDateDialog", FakeDialog),
+            ):
                 result = self.window._ask_folder_date(selected, "Evento")
 
         self.assertEqual(FakeDialog.calls, 1)
         self.assertEqual(result, "25.04.09 - Evento")
+
+    def test_workflow_uses_creation_date_without_opening_dialog(self):
+        selected = {"one.jpg": 1, "two.jpg": 1}
+        self.window.controller.image_files = list(selected)
+
+        with (
+            patch.object(
+                self.window.controller,
+                "folder_creation_date_range",
+                return_value=(
+                    datetime.date(2025, 4, 9),
+                    datetime.date(2025, 4, 9),
+                ),
+            ),
+            patch("main_window.FolderDateDialog") as dialog,
+        ):
+            result = self.window._ask_folder_date(selected, "Evento")
+
+        dialog.assert_not_called()
+        self.assertEqual(result, "25.04.09 - Evento")
+
+    def test_workflow_uses_compact_creation_date_range(self):
+        selected = {"one.jpg": 1, "two.jpg": 1}
+        self.window.controller.image_files = list(selected)
+
+        with (
+            patch.object(
+                self.window.controller,
+                "folder_creation_date_range",
+                return_value=(
+                    datetime.date(2026, 6, 25),
+                    datetime.date(2026, 7, 5),
+                ),
+            ),
+            patch("main_window.FolderDateDialog") as dialog,
+        ):
+            result = self.window._ask_folder_date(selected, "Evento")
+
+        dialog.assert_not_called()
+        self.assertEqual(result, "26.06.25~07.05 - Evento")
 
 
 if __name__ == "__main__":

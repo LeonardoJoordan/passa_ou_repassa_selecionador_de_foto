@@ -180,10 +180,11 @@ class SettingsDialog(QDialog):
         
         # --- SEÇÃO 1: DATAÇÃO DA PASTA ---
         self.chk_auto_date = QCheckBox(
-            "Adicionar uma data ao nome da pasta (AA.MM.DD - )"
+            "Adicionar data ou intervalo ao nome da pasta (AA.MM.DD - )"
         )
         self.chk_auto_date.setToolTip(
-            "Pergunta uma única vez qual data deve aparecer no nome da pasta."
+            "Usa automaticamente as datas de criação das fotos. Se elas não "
+            "estiverem disponíveis, pede confirmação sugerindo a última modificação."
         )
         main_layout.addWidget(self.chk_auto_date)
         

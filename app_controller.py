@@ -1,6 +1,13 @@
 import datetime
+import json
 import os
+import subprocess
 from pathlib import Path
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
 
 from formats import SUPPORTED_IMAGE_EXTENSIONS
 from selector import ImageSelector
@@ -12,6 +19,7 @@ WINDOWS_RESERVED_NAMES = {
     *(f"COM{number}" for number in range(1, 10)),
     *(f"LPT{number}" for number in range(1, 10)),
 }
+EXIF_CREATION_DATE_TAGS = (36867, 36868, 306)
 
 
 class CullingController:
@@ -128,9 +136,160 @@ class CullingController:
                 continue
         return min(modification_dates) if modification_dates else None
 
+    @classmethod
+    def folder_creation_date_range(cls, file_paths):
+        creation_dates = []
+        unresolved_paths = []
+        for path in file_paths:
+            embedded_date = cls._embedded_creation_date(path)
+            if embedded_date is None:
+                unresolved_paths.append(path)
+            else:
+                creation_dates.append(embedded_date)
+
+        exiftool_dates = cls._exiftool_creation_dates(unresolved_paths)
+        for path in unresolved_paths:
+            creation_date = exiftool_dates.get(cls._normalized_path(path))
+            if creation_date is None:
+                creation_date = cls._filesystem_creation_date(path)
+            if creation_date is not None:
+                creation_dates.append(creation_date)
+        if not creation_dates:
+            return None
+        return min(creation_dates), max(creation_dates)
+
+    @classmethod
+    def folder_creation_date(cls, file_paths):
+        date_range = cls.folder_creation_date_range(file_paths)
+        return date_range[0] if date_range is not None else None
+
+    @classmethod
+    def file_creation_date(cls, path):
+        embedded_date = cls._embedded_creation_date(path)
+        if embedded_date is not None:
+            return embedded_date
+
+        return cls._filesystem_creation_date(path)
+
+    @staticmethod
+    def _filesystem_creation_date(path):
+        try:
+            stat_result = os.stat(path)
+            timestamp = getattr(stat_result, "st_birthtime", None)
+            if timestamp is None and os.name == "nt":
+                timestamp = stat_result.st_ctime
+            if timestamp is not None:
+                return datetime.datetime.fromtimestamp(timestamp).date()
+        except (OSError, OverflowError, ValueError):
+            pass
+        return None
+
+    @classmethod
+    def _exiftool_creation_dates(cls, file_paths):
+        if not file_paths:
+            return {}
+
+        try:
+            from export_service import find_exiftool
+
+            executable = find_exiftool()
+        except ImportError:
+            executable = None
+        if not executable:
+            return {}
+
+        creation_dates = {}
+        chunk_size = 100
+        for offset in range(0, len(file_paths), chunk_size):
+            chunk = file_paths[offset:offset + chunk_size]
+            command = [
+                executable,
+                "-json",
+                "-DateTimeOriginal",
+                "-CreateDate",
+                *(os.fspath(path) for path in chunk),
+            ]
+            try:
+                completed = subprocess.run(
+                    command,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    creationflags=0x08000000 if os.name == "nt" else 0,
+                )
+                records = json.loads(completed.stdout or "[]")
+            except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+                continue
+
+            for record in records:
+                source_path = record.get("SourceFile")
+                if not source_path:
+                    continue
+                for field in ("DateTimeOriginal", "CreateDate"):
+                    parsed_date = cls._parse_metadata_date(record.get(field))
+                    if parsed_date is not None:
+                        creation_dates[cls._normalized_path(source_path)] = parsed_date
+                        break
+        return creation_dates
+
+    @staticmethod
+    def _normalized_path(path):
+        return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+    @staticmethod
+    def _embedded_creation_date(path):
+        if Image is None:
+            return None
+
+        try:
+            with Image.open(path) as image:
+                exif = image.getexif()
+                for tag in EXIF_CREATION_DATE_TAGS:
+                    parsed_date = CullingController._parse_metadata_date(
+                        exif.get(tag)
+                    )
+                    if parsed_date is not None:
+                        return parsed_date
+        except Exception:
+            # Metadados malformados não devem impedir o fallback para mtime.
+            return None
+        return None
+
+    @staticmethod
+    def _parse_metadata_date(value):
+        if isinstance(value, bytes):
+            value = value.decode("ascii", errors="ignore")
+        if not isinstance(value, str):
+            return None
+
+        value = value.strip()
+        for date_format in ("%Y:%m:%d", "%Y-%m-%d"):
+            try:
+                return datetime.datetime.strptime(value[:10], date_format).date()
+            except ValueError:
+                continue
+        return None
+
     @staticmethod
     def folder_date_prefix(folder_date):
-        return f"{folder_date.strftime('%y.%m.%d')} - "
+        return CullingController.folder_date_range_prefix(
+            folder_date,
+            folder_date,
+        )
+
+    @staticmethod
+    def folder_date_range_prefix(start_date, end_date):
+        start_date, end_date = sorted((start_date, end_date))
+        start_text = start_date.strftime("%y.%m.%d")
+        if start_date == end_date:
+            return f"{start_text} - "
+        if start_date.year != end_date.year:
+            end_text = end_date.strftime("%y.%m.%d")
+        elif start_date.month != end_date.month:
+            end_text = end_date.strftime("%m.%d")
+        else:
+            end_text = end_date.strftime("%d")
+        return f"{start_text}~{end_text} - "
 
     @staticmethod
     def validate_folder_name(folder_name):
