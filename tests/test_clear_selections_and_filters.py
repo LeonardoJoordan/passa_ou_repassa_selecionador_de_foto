@@ -83,7 +83,7 @@ class ClearSelectionsAndFiltersTests(unittest.TestCase):
 
     def test_clear_button_is_centered_next_to_filters(self):
         button = self.window.controls.btn_clear_selections
-        layout = self.window.controls.layout()
+        layout = self.window.controls.filter_bar.parentWidget().layout()
 
         self.assertEqual(button.text(), "Limpar seleções")
         self.assertEqual(

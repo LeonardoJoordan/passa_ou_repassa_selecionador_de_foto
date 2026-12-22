@@ -48,13 +48,16 @@ class CullingApp(QMainWindow):
     ZOOM_IMAGE_MAX_BYTES = 256 * 1024 * 1024
     PREVIEW_LIMIT_RANGE = (720, 2560)
     PREVIEWS_AHEAD = 3
+    DEFAULT_SIZE = (1100, 800)
+    # Alturas da janela abaixo das quais a interface economiza espaço.
+    COMPACT_BELOW = 770
+    HIDE_LOG_BELOW = 680
     THUMBNAILS_BEHIND = 50
     THUMBNAILS_AHEAD = 100
 
     def __init__(self, restore_session=True, rating_store=None):
         super().__init__()
-        self.setWindowTitle("Selecionador de Fotos - v1.2")
-        self.resize(1100, 750)
+        self.setWindowTitle("Selecionador de Fotos - v1.2.1")
         self.setStyleSheet("background-color: #1e1e1e; color: #ecf0f1;")
 
         self.settings = QSettings("LeonardoSoft", "SelecionadorFotos")
@@ -90,7 +93,9 @@ class CullingApp(QMainWindow):
         )
         self.save_timer = self._single_shot_timer(500, self._save_ratings)
 
+        self.density = None
         self._build_interface(restore_session)
+        self._fit_to_screen()
         self._start_image_worker()
         self._connect_signals()
         if restore_session:
@@ -119,7 +124,7 @@ class CullingApp(QMainWindow):
         self.preview_frame.setStyleSheet(
             "background-color: #000; border: 1px solid #333;"
         )
-        self.preview_frame.setMinimumSize(500, 400)
+        self.preview_frame.setMinimumSize(320, 200)
         self.controls = ExportControlsPanel()
         self.controls.set_include_subfolders_state(self.include_subfolders)
         can_correct = auto_exposure.is_available()
@@ -253,6 +258,33 @@ class CullingApp(QMainWindow):
             event.ignore()
             return
         super().closeEvent(event)
+
+    def _fit_to_screen(self):
+        """Abre no tamanho padrão ou, se a tela for menor, maximizada."""
+        width, height = self.DEFAULT_SIZE
+        available = self.screen().availableGeometry()
+        title_bar = 40
+        fits = width <= available.width() and height + title_bar <= available.height()
+        self.resize(
+            min(width, available.width() - 20),
+            min(height, available.height() - title_bar - 20),
+        )
+        if not fits:
+            self.setWindowState(self.windowState() | Qt.WindowMaximized)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply_density()
+
+    def _apply_density(self):
+        height = self.height()
+        density = (height < self.COMPACT_BELOW, height >= self.HIDE_LOG_BELOW)
+        if density == self.density:
+            return
+        self.density = density
+        compact, show_log = density
+        self.controls.set_compact(compact, show_log)
+        self.filmstrip.set_compact(compact)
 
     def changeEvent(self, event):
         if (

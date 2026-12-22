@@ -10,8 +10,8 @@ Build local:
 
 ```bash
 flatpak-builder --repo=repo --force-clean build-dir com.leobelisario.PassaOuRepassaSelecionador.yaml
-flatpak build-bundle repo PassaOuRepassaSelecionador-1.2-x86_64.flatpak com.leobelisario.PassaOuRepassaSelecionador
-flatpak install --user --reinstall PassaOuRepassaSelecionador-1.2-x86_64.flatpak
+flatpak build-bundle repo PassaOuRepassaSelecionador-1.2.1-x86_64.flatpak com.leobelisario.PassaOuRepassaSelecionador
+flatpak install --user --reinstall PassaOuRepassaSelecionador-1.2.1-x86_64.flatpak
 ```
 
 Para gerar o AppImage, use `./script_appimage.sh` na raiz do projeto.

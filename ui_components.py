@@ -12,6 +12,8 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QStyle,
     QStyledItemDelegate,
     QTextEdit,
@@ -105,6 +107,34 @@ class RatingFilterBar(QWidget):
             button.setChecked(selected)
 
 
+class ShrinkableArea(QScrollArea):
+    """Ocupa a altura exata do conteúdo e só ganha rolagem quando falta espaço."""
+
+    def __init__(self, content, parent=None):
+        super().__init__(parent)
+        self.setWidgetResizable(True)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        self.setMinimumHeight(80)
+        self.setStyleSheet("""
+            QScrollArea { border: none; background: transparent; }
+            QScrollBar:vertical { background: transparent; width: 12px; }
+            QScrollBar::handle:vertical {
+                background: #5d6d7e; border-radius: 4px; min-height: 30px; margin-left: 4px;
+            }
+            QScrollBar::handle:vertical:hover { background: #7f8c8d; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+        """)
+        content.setObjectName("ScrollContent")
+        content.setStyleSheet("#ScrollContent { background: transparent; }")
+        self.setWidget(content)
+        self.viewport().setAutoFillBackground(False)
+
+    def sizeHint(self):
+        return self.widget().sizeHint()
+
+
 class ExportControlsPanel(QFrame):
     source_requested = Signal()
     include_subfolders_changed = Signal(bool)
@@ -128,7 +158,11 @@ class ExportControlsPanel(QFrame):
                 border-radius: 4px;
             }
         """)
-        layout = QVBoxLayout(self)
+        panel_layout = QVBoxLayout(self)
+        panel_layout.setSpacing(6)
+        options = QWidget()
+        layout = QVBoxLayout(options)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
 
         self.btn_source = QPushButton("📂 1. Abrir Pasta Origem")
@@ -183,6 +217,8 @@ class ExportControlsPanel(QFrame):
         self.log_box.setReadOnly(True)
         self.log_box.document().setMaximumBlockCount(2000)
         self.log_box.setMinimumHeight(50)
+        # Só recebe a sobra: não disputa espaço com as opções acima.
+        self.log_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
         self.log_box.setPlaceholderText("Histórico de ações...")
         self.log_box.setStyleSheet("""
             background-color: #222;
@@ -270,10 +306,27 @@ class ExportControlsPanel(QFrame):
         layout.addWidget(folder_label)
         layout.addWidget(self.input_folder_name)
         layout.addWidget(self.chk_auto_exposure)
-        layout.addWidget(self.btn_export)
-        layout.addWidget(self.btn_cancel_export)
-        layout.addWidget(self.status_label)
-        layout.addWidget(self.log_box, 1)
+
+        # A exportação fica fora da rolagem para estar sempre à vista.
+        self.options_area = ShrinkableArea(options)
+        panel_layout.addWidget(self.options_area)
+        panel_layout.addWidget(self.btn_export)
+        panel_layout.addWidget(self.btn_cancel_export)
+        panel_layout.addWidget(self.status_label)
+        panel_layout.addWidget(self.log_box, 1)
+        self.bottom_spacer = QWidget()
+        self.bottom_spacer.setStyleSheet("background: transparent;")
+        self.bottom_spacer.hide()
+        panel_layout.addWidget(self.bottom_spacer, 1)
+
+    def set_compact(self, compact, show_log):
+        self.filter_explanation.setVisible(not compact)
+        self.filter_bar.setToolTip(self.filter_explanation.text() if compact else "")
+        for button in (self.btn_export, self.btn_cancel_export):
+            button.setFixedHeight(40 if compact else 50)
+        self.log_box.setVisible(show_log)
+        self.bottom_spacer.setVisible(not show_log)
+        self.options_area.updateGeometry()
 
     def set_include_subfolders_state(self, checked):
         button = self.btn_include_subfolders
@@ -286,6 +339,7 @@ class ThumbnailDelegate(QStyledItemDelegate):
     """Desenha a miniatura direto do cache, sem guardar uma cópia por item."""
 
     ITEM_SIZE = QSize(142, 142)
+    COMPACT_ITEM_SIZE = QSize(104, 104)
     MARGIN = 6
     LABEL_HEIGHT = 20
     BADGE_SIZE = 26
@@ -295,9 +349,10 @@ class ThumbnailDelegate(QStyledItemDelegate):
         self._thumbnail_for = thumbnail_for
         self._rating_for = rating_for
         self._has_failed = has_failed
+        self.item_size = self.ITEM_SIZE
 
     def sizeHint(self, option, index):
-        return self.ITEM_SIZE
+        return self.item_size
 
     def paint(self, painter, option, index):
         path = index.data(Qt.UserRole)
@@ -354,13 +409,15 @@ class ThumbnailDelegate(QStyledItemDelegate):
 
 class PhotoFilmstrip(QListWidget):
     visible_range_changed = Signal()
+    HEIGHT = 166
+    COMPACT_HEIGHT = 128
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFlow(QListWidget.LeftToRight)
         self.setWrapping(False)
         self.setUniformItemSizes(True)
-        self.setFixedHeight(166)
+        self.setFixedHeight(self.HEIGHT)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOn)
         self.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
@@ -379,6 +436,18 @@ class PhotoFilmstrip(QListWidget):
         scrollbar.valueChanged.connect(self.visible_range_changed)
         scrollbar.rangeChanged.connect(self.visible_range_changed)
 
+    def set_compact(self, compact):
+        delegate = self.itemDelegate()
+        delegate.item_size = (
+            delegate.COMPACT_ITEM_SIZE if compact else delegate.ITEM_SIZE
+        )
+        self.setFixedHeight(self.COMPACT_HEIGHT if compact else self.HEIGHT)
+        self.doItemsLayout()
+        if self.currentItem() is not None:
+            self.scrollToItem(
+                self.currentItem(), QAbstractItemView.PositionAtCenter
+            )
+
     def wheelEvent(self, event):
         delta = event.angleDelta().y() or event.angleDelta().x()
         scrollbar = self.horizontalScrollBar()
@@ -390,7 +459,7 @@ class PhotoFilmstrip(QListWidget):
         first = self.indexAt(QPoint(4, 40)).row()
         if first < 0:
             return []
-        on_screen = self.viewport().width() // ThumbnailDelegate.ITEM_SIZE.width() + 2
+        on_screen = self.viewport().width() // self.itemDelegate().item_size.width() + 2
         ahead = self._collect(range(first, self.count()), on_screen + after)
         behind = self._collect(range(first - 1, -1, -1), before)
         return ahead + behind

@@ -141,4 +141,4 @@ modules:
 # Preparação:
 #   flatpak install flathub org.gnome.Platform//47 org.gnome.Sdk//47
 # Build, bundle e instalação local:
-#   flatpak-builder --repo=repo --force-clean build-dir com.leobelisario.PassaOuRepassaSelecionador.yaml && flatpak build-bundle repo PassaOuRepassaSelecionador-1.2-x86_64.flatpak com.leobelisario.PassaOuRepassaSelecionador && flatpak install --user --reinstall PassaOuRepassaSelecionador-1.2-x86_64.flatpak
+#   flatpak-builder --repo=repo --force-clean build-dir com.leobelisario.PassaOuRepassaSelecionador.yaml && flatpak build-bundle repo PassaOuRepassaSelecionador-1.2.1-x86_64.flatpak com.leobelisario.PassaOuRepassaSelecionador && flatpak install --user --reinstall PassaOuRepassaSelecionador-1.2.1-x86_64.flatpak
