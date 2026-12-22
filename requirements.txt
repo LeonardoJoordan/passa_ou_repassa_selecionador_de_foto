@@ -5,3 +5,4 @@ PySide6_Addons==6.10.1
 PySide6_Essentials==6.10.1
 rawpy==0.25.1
 shiboken6==6.10.1
+opencv-python-headless==5.1.0.95

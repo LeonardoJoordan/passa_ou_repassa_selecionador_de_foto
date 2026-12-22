@@ -1,8 +1,8 @@
 import os
 import time
 
-from PySide6.QtCore import QEvent, QSettings, QSize, Qt
-from PySide6.QtGui import QIcon, QPixmap
+from PySide6.QtCore import QEvent, QEventLoop, QSettings, QStandardPaths, Qt, QTimer
+from PySide6.QtGui import QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFileDialog,
@@ -11,10 +11,13 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QProgressBar,
+    QProgressDialog,
+    QPushButton,
     QVBoxLayout,
     QWidget,
 )
 
+import auto_exposure
 import export_service
 from app_controller import CullingController
 from cache_utils import ByteSizeLRU
@@ -27,8 +30,15 @@ from ui_components import (
     ExportControlsPanel,
     FolderDateDialog,
     PhotoFilmstrip,
+    ThumbnailDelegate,
 )
-from workers import ExportWorker
+from rating_store import RatingStore
+from workers import BackgroundCall, ExportWorker
+
+
+def default_rating_store():
+    base = QStandardPaths.writableLocation(QStandardPaths.GenericDataLocation)
+    return RatingStore(os.path.join(base, "SelecionadorFotos", "classificacoes"))
 
 
 class CullingApp(QMainWindow):
@@ -36,15 +46,21 @@ class CullingApp(QMainWindow):
     THUMBNAIL_CACHE_BYTES = 96 * 1024 * 1024
     PREVIEW_CACHE_BYTES = 256 * 1024 * 1024
     ZOOM_IMAGE_MAX_BYTES = 256 * 1024 * 1024
+    PREVIEW_LIMIT_RANGE = (720, 2560)
+    PREVIEWS_AHEAD = 3
+    THUMBNAILS_BEHIND = 50
+    THUMBNAILS_AHEAD = 100
 
-    def __init__(self, restore_session=True):
+    def __init__(self, restore_session=True, rating_store=None):
         super().__init__()
-        self.setWindowTitle("Selecionador de Fotos - v1.1")
+        self.setWindowTitle("Selecionador de Fotos - v1.2")
         self.resize(1100, 750)
         self.setStyleSheet("background-color: #1e1e1e; color: #ecf0f1;")
 
         self.settings = QSettings("LeonardoSoft", "SelecionadorFotos")
-        self.controller = CullingController()
+        if rating_store is None and restore_session:
+            rating_store = default_rating_store()
+        self.controller = CullingController(rating_store)
         self.current_source_folder = ""
         self.current_dest_base = ""
         self.include_subfolders = (
@@ -59,17 +75,36 @@ class CullingApp(QMainWindow):
         self.held_rating_keys = []
         self.active_sweep_rating = None
         self.pending_zoom_path = None
-        self.last_preview_limit = None
+        self.preview_limit = self.PREVIEW_LIMIT_RANGE[0]
+        self.wanted_preview_limit = self.preview_limit
+        self.navigation_direction = 1
+        self.failed_paths = set()
+        self.background_call = None
+        self.maximized_before_fullscreen = False
         self.export_worker = None
 
-        self._build_interface()
-        self._connect_signals()
+        # Agrupam eventos em rajada (rolagem, redimensionamento, notas).
+        self.thumbnail_timer = self._single_shot_timer(30, self._request_thumbnails)
+        self.preview_limit_timer = self._single_shot_timer(
+            200, self._apply_preview_limit
+        )
+        self.save_timer = self._single_shot_timer(500, self._save_ratings)
+
+        self._build_interface(restore_session)
         self._start_image_worker()
+        self._connect_signals()
         if restore_session:
             self.restore_saved_folders()
         self.update_filter_visuals()
 
-    def _build_interface(self):
+    def _single_shot_timer(self, interval, callback):
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.setInterval(interval)
+        timer.timeout.connect(callback)
+        return timer
+
+    def _build_interface(self, restore_session):
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
         main_layout = QVBoxLayout(central_widget)
@@ -87,16 +122,50 @@ class CullingApp(QMainWindow):
         self.preview_frame.setMinimumSize(500, 400)
         self.controls = ExportControlsPanel()
         self.controls.set_include_subfolders_state(self.include_subfolders)
+        can_correct = auto_exposure.is_available()
+        self.controls.chk_auto_exposure.setEnabled(can_correct)
+        self.controls.chk_auto_exposure.setChecked(
+            can_correct
+            and restore_session
+            and self.settings.value("auto_exposure", False, type=bool)
+        )
 
         top_layout.addWidget(self.preview_frame, 1)
         top_layout.addWidget(self.controls)
 
         self.filmstrip = PhotoFilmstrip()
+        self.filmstrip.setItemDelegate(
+            ThumbnailDelegate(
+                self.thumbnails_cache.get,
+                self.controller.rating,
+                self.failed_paths.__contains__,
+                self.filmstrip,
+            )
+        )
         self.filmstrip.setToolTip(
             "Segure uma nota de 0 a 5 e uma seta para classificar várias fotos rapidamente."
         )
         self.filmstrip.installEventFilter(self)
         self.preview_frame.installEventFilter(self)
+
+        self.btn_toggle_panel = QPushButton("Ocultar painel")
+        self.btn_toggle_panel.setToolTip("Mostrar ou ocultar o painel lateral (P)")
+        self.btn_fullscreen = QPushButton("Tela cheia")
+        self.btn_fullscreen.setToolTip("Tela cheia (F ou F11; Esc para sair)")
+        view_buttons = QWidget()
+        view_buttons.setStyleSheet("background: transparent; border: none;")
+        view_row = QHBoxLayout(view_buttons)
+        view_row.setContentsMargins(0, 0, 0, 0)
+        view_row.setSpacing(6)
+        for button in (self.btn_toggle_panel, self.btn_fullscreen):
+            button.setFocusPolicy(Qt.NoFocus)
+            button.setStyleSheet(
+                "QPushButton { background-color: rgba(52, 73, 94, 210); color: #ecf0f1;"
+                " border: none; border-radius: 4px; padding: 5px 12px; }"
+                "QPushButton:hover { background-color: #466179; }"
+            )
+            view_row.addWidget(button)
+        self.preview_frame.setCornerWidget(view_buttons)
 
         self.progress = QProgressBar()
         self.progress.setVisible(False)
@@ -122,13 +191,27 @@ class CullingApp(QMainWindow):
         )
         self.controls.filter_bar.main_filter_requested.connect(self.toggle_main_filter)
         self.controls.filter_bar.rating_filter_requested.connect(self.toggle_filter)
+        self.controls.chk_auto_exposure.toggled.connect(
+            lambda checked: self.settings.setValue("auto_exposure", checked)
+        )
+        self.controls.cancel_export_requested.connect(self.cancel_export)
+        self.btn_toggle_panel.clicked.connect(self.toggle_panel)
+        self.btn_fullscreen.clicked.connect(self.toggle_fullscreen)
+        QShortcut(QKeySequence(Qt.Key_F11), self, self.toggle_fullscreen)
+        self.exit_fullscreen_shortcut = QShortcut(
+            QKeySequence(Qt.Key_Escape), self, self.toggle_fullscreen
+        )
+        self.exit_fullscreen_shortcut.setEnabled(False)
+        self.filmstrip.visible_range_changed.connect(self.thumbnail_timer.start)
         self.filmstrip.currentItemChanged.connect(self.on_selection_changed)
         self.preview_frame.signals.max_size_changed.connect(self.handle_preview_resize)
 
     def _start_image_worker(self):
         self.image_worker = ImageLoaderWorker()
         self.image_worker.signals.thumbnail_loaded.connect(self.add_thumbnail)
+        self.image_worker.signals.thumbnail_failed.connect(self.on_thumbnail_failed)
         self.image_worker.signals.preview_loaded.connect(self.update_preview_slot)
+        self.image_worker.signals.preview_failed.connect(self.on_preview_failed)
         self.image_worker.signals.full_resolution_loaded.connect(
             self.on_full_resolution_loaded
         )
@@ -138,6 +221,10 @@ class CullingApp(QMainWindow):
         self.image_worker.start()
 
     def closeEvent(self, event):
+        if self.background_call is not None:
+            event.ignore()
+            return
+
         if self.export_worker is not None and self.export_worker.isRunning():
             self.export_worker.request_cancel()
             if not self.export_worker.wait(10000):
@@ -147,6 +234,18 @@ class CullingApp(QMainWindow):
                     "O arquivo atual ainda está sendo finalizado com segurança. "
                     "Tente fechar novamente em alguns instantes.",
                 )
+                event.ignore()
+                return
+
+        if not self._save_ratings():
+            answer = QMessageBox.question(
+                self,
+                "Classificações não salvas",
+                "Não foi possível salvar as classificações. Fechar mesmo assim?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
                 event.ignore()
                 return
 
@@ -165,12 +264,51 @@ class CullingApp(QMainWindow):
         super().changeEvent(event)
 
     def handle_preview_resize(self, rect_f):
-        target = max(int(rect_f.width()), int(rect_f.height()))
-        final_size = max(400, min(1920, target))
-        if final_size == self.last_preview_limit:
+        ratio = self.devicePixelRatioF()
+        target = int(max(rect_f.width(), rect_f.height()) * ratio)
+        smallest, largest = self.PREVIEW_LIMIT_RANGE
+        self.wanted_preview_limit = max(smallest, min(largest, target))
+        self.preview_limit_timer.start()
+
+    def _apply_preview_limit(self):
+        # Só cresce: ao diminuir a janela, a prévia maior continua servindo.
+        if self.wanted_preview_limit <= self.preview_limit:
             return
-        self.last_preview_limit = final_size
-        self.image_worker.set_max_preview_size(QSize(final_size, final_size))
+        self.preview_limit = self.wanted_preview_limit
+        self.image_worker.set_preview_limit(self.preview_limit)
+        self.previews_cache.clear()
+        self._request_previews()
+
+    def _save_ratings(self):
+        self.save_timer.stop()
+        try:
+            self.controller.save_ratings()
+        except OSError as exc:
+            self.log(f"⚠️ Não foi possível salvar as classificações: {exc}")
+            return False
+        return True
+
+    def toggle_panel(self):
+        self._set_panel_visible(self.controls.isHidden())
+
+    def _set_panel_visible(self, visible):
+        self.controls.setVisible(visible)
+        self.btn_toggle_panel.setText("Ocultar painel" if visible else "Mostrar painel")
+        self.preview_frame.place_corner_widget()
+        self.filmstrip.setFocus()
+
+    def toggle_fullscreen(self):
+        entering = not self.isFullScreen()
+        if entering:
+            self.maximized_before_fullscreen = self.isMaximized()
+            self.showFullScreen()
+        elif self.maximized_before_fullscreen:
+            self.showMaximized()
+        else:
+            self.showNormal()
+        self.exit_fullscreen_shortcut.setEnabled(entering)
+        self.btn_fullscreen.setText("Sair da tela cheia" if entering else "Tela cheia")
+        self._set_panel_visible(not entering)
 
     def log(self, text):
         self.controls.log_box.append(text)
@@ -221,7 +359,14 @@ class CullingApp(QMainWindow):
             )
             return
 
-        if self.current_source_folder and self.controller.has_rated_images():
+        ratings_are_safe = (
+            self.controller.rating_store is not None and self._save_ratings()
+        )
+        if (
+            self.current_source_folder
+            and self.controller.has_rated_images()
+            and not ratings_are_safe
+        ):
             answer = QMessageBox.question(
                 self,
                 "Recarregar pasta?",
@@ -290,25 +435,30 @@ class CullingApp(QMainWindow):
     def _clear_source_folder(self):
         self.current_source_folder = ""
         self.controls.input_source.clear()
+        self._save_ratings()
         self.controller.clear_images()
-        self.image_worker.set_paths([])
-        self.filmstrip.clear()
-        self.thumbnails_cache.clear()
-        self.previews_cache.clear()
-        self.preview_frame.clear()
+        self._reset_images()
+        self.update_filter_visuals()
         self.preview_frame.setText("Selecione uma pasta de origem.")
         self.controls.status_label.setText("Aguardando...")
         self.settings.remove("last_source_folder")
         self.settings.sync()
 
-    def load_images(self, folder):
+    def _reset_images(self):
+        self.image_worker.clear()
         self.filmstrip.clear()
         self.reset_last_rating_tap()
         self._clear_held_rating_keys()
         self.thumbnails_cache.clear()
         self.previews_cache.clear()
+        self.failed_paths.clear()
         self.pending_zoom_path = None
         self.preview_frame.clear()
+        self.preview_frame.setInfo("")
+
+    def load_images(self, folder):
+        self._save_ratings()
+        self._reset_images()
         self.preview_frame.setText("Carregando...")
 
         try:
@@ -318,7 +468,7 @@ class CullingApp(QMainWindow):
             )
         except OSError as exc:
             self.controller.clear_images()
-            self.image_worker.set_paths([])
+            self.update_filter_visuals()
             self.controls.status_label.setText("Erro ao ler pasta.")
             self.log(f"❌ Erro ao ler pasta: {exc}")
             QMessageBox.warning(self, "Ops", f"Não foi possível ler a pasta:\n{exc}")
@@ -327,49 +477,97 @@ class CullingApp(QMainWindow):
         self.controls.status_label.setText(f"{len(image_files)} fotos encontradas.")
         for warning in self.controller.scan_warnings:
             self.log(f"⚠️ Subpasta ignorada: {warning}")
-        self.image_worker.set_paths(image_files)
+        restored = len(self.controller.selector.get_selected_items())
+        if restored:
+            self.log(f"⭐ {restored} classificação(ões) recuperada(s).")
+        self._fill_filmstrip(image_files)
+        if not image_files:
+            self.preview_frame.setText("Nenhuma foto nesta pasta.")
         self.progress.setVisible(False)
         self.filmstrip.setFocus()
         self.update_filter_visuals()
         return True
 
+    def _fill_filmstrip(self, paths):
+        self.filmstrip.setUpdatesEnabled(False)
+        for path in paths:
+            if self.include_subfolders and self.current_source_folder:
+                label = os.path.relpath(path, self.current_source_folder)
+            else:
+                label = os.path.basename(path)
+            item = QListWidgetItem(label)
+            item.setData(Qt.UserRole, path)
+            self.filmstrip.addItem(item)
+        self.filmstrip.setUpdatesEnabled(True)
+        if paths:
+            self.filmstrip.setCurrentRow(0)
+        self.thumbnail_timer.start()
+
+    def _request_thumbnails(self):
+        nearby = self.filmstrip.visible_paths(
+            self.THUMBNAILS_BEHIND, self.THUMBNAILS_AHEAD
+        )
+        self.image_worker.request_thumbnails(
+            [
+                path
+                for path in nearby
+                if path not in self.thumbnails_cache and path not in self.failed_paths
+            ]
+        )
+
+    def _request_previews(self):
+        current = self.filmstrip.currentItem()
+        if current is None:
+            return
+        row = self.filmstrip.currentRow()
+        direction = self.navigation_direction
+        items = [current]
+        items += self._visible_neighbors(row, direction, self.PREVIEWS_AHEAD)
+        items += self._visible_neighbors(row, -direction, 1)
+        paths = [item.data(Qt.UserRole) for item in items]
+        self.image_worker.request_previews(
+            [path for path in paths if path not in self.previews_cache],
+            current=paths[0],
+        )
+
+    def _visible_neighbors(self, row, direction, limit):
+        neighbors = []
+        candidate = row + direction
+        while 0 <= candidate < self.filmstrip.count() and len(neighbors) < limit:
+            item = self.filmstrip.item(candidate)
+            if not item.isHidden():
+                neighbors.append(item)
+            candidate += direction
+        return neighbors
+
     def add_thumbnail(self, path, image):
         if not self.controller.contains_path(path):
             return
+        self.thumbnails_cache.put(path, QPixmap.fromImage(image))
+        self.filmstrip.viewport().update()
 
-        pixmap = QPixmap.fromImage(image)
-        self.thumbnails_cache.put(path, pixmap)
-        rating = self.controller.rating(path)
-        display_pixmap = self.controller.selector.apply_overlay(pixmap, rating)
+    def on_thumbnail_failed(self, path):
+        if self.controller.contains_path(path):
+            self.failed_paths.add(path)
+            self.filmstrip.viewport().update()
 
-        if self.include_subfolders and self.current_source_folder:
-            item_label = os.path.relpath(path, self.current_source_folder)
-        else:
-            item_label = os.path.basename(path)
-        item = QListWidgetItem(item_label)
-        item.setIcon(QIcon(display_pixmap))
-        item.setData(Qt.UserRole, path)
-        item.setHidden(not self.controller.should_show(path))
-        self.filmstrip.addItem(item)
+    def _is_current(self, path):
+        current = self.filmstrip.currentItem()
+        return current is not None and current.data(Qt.UserRole) == path
 
-        if self.filmstrip.currentItem() is None and not item.isHidden():
-            self.filmstrip.setCurrentItem(item)
-            self.filmstrip.setFocus()
-
-    def update_preview_slot(self, path, image):
-        if not self.controller.contains_path(path):
+    def update_preview_slot(self, path, image, limit):
+        # Um limite menor vem de um pedido anterior ao aumento da janela.
+        if not self.controller.contains_path(path) or limit < self.preview_limit:
             return
 
         pixmap = QPixmap.fromImage(image)
         self.previews_cache.put(path, pixmap)
-        current = self.filmstrip.currentItem()
-        if (
-            current
-            and current.data(Qt.UserRole) == path
-            and not self.preview_frame._is_zoomed
-        ):
+        if self._is_current(path) and not self.preview_frame._is_zoomed:
             self.preview_frame.setPixmap(pixmap)
-            self.preview_frame.setText("")
+
+    def on_preview_failed(self, path):
+        if self._is_current(path) and not self.preview_frame._is_zoomed:
+            self.preview_frame.setText("Não foi possível abrir esta foto.")
 
     def on_selection_changed(self, current, previous):
         if not current:
@@ -378,16 +576,41 @@ class CullingApp(QMainWindow):
         self.pending_zoom_path = None
         self.preview_frame.stop_zoom_mode()
         self.filmstrip.scrollToItem(current, QAbstractItemView.PositionAtCenter)
+        if previous is not None:
+            moved_back = self.filmstrip.row(current) < self.filmstrip.row(previous)
+            self.navigation_direction = -1 if moved_back else 1
 
         path = current.data(Qt.UserRole)
-        self.image_worker.update_position(self.filmstrip.row(current))
         pixmap = self.previews_cache.get(path)
         if pixmap is not None:
             self.preview_frame.setPixmap(pixmap)
         else:
             self.preview_frame.clear()
             self.preview_frame.setText("Carregando...")
+        self._request_previews()
         self.controls.status_label.setText(f"Vendo: {os.path.basename(path)}")
+        self._update_photo_info()
+
+    def _update_photo_info(self):
+        current = self.filmstrip.currentItem()
+        if current is None or current.isHidden():
+            self.preview_frame.setInfo("")
+            return
+
+        row = self.filmstrip.currentRow()
+        total = self.filmstrip.count()
+        position = row + 1
+        if self.controller.active_filters:
+            visible = [
+                index
+                for index in range(total)
+                if not self.filmstrip.item(index).isHidden()
+            ]
+            position = visible.index(row) + 1
+            total = len(visible)
+        rating = self.controller.rating(current.data(Qt.UserRole))
+        stars = "★" * rating + "☆" * (5 - rating) if rating else "Sem nota"
+        self.preview_frame.setInfo(f"{position} de {total}   {stars}")
 
     def eventFilter(self, obj, event):
         is_target = obj is self.filmstrip or obj is self.preview_frame
@@ -405,6 +628,12 @@ class CullingApp(QMainWindow):
             key = event.key()
             if event.text().lower() == "z":
                 self.toggle_zoom_logic()
+                return True
+            if event.text().lower() == "f" and not event.isAutoRepeat():
+                self.toggle_fullscreen()
+                return True
+            if event.text().lower() == "p" and not event.isAutoRepeat():
+                self.toggle_panel()
                 return True
 
             if key in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down):
@@ -463,11 +692,10 @@ class CullingApp(QMainWindow):
         path = item.data(Qt.UserRole)
         had_ratings = self.controller.has_rated_images()
         self.controller.set_rating(path, rating)
-        clean_pixmap = self.thumbnails_cache.get(path)
-        if clean_pixmap is not None:
-            item.setIcon(
-                QIcon(self.controller.selector.apply_overlay(clean_pixmap, rating))
-            )
+        self.save_timer.start()
+        self.filmstrip.viewport().update()
+        self._update_counts()
+        self._update_photo_info()
 
         if (
             self.controller.active_filters
@@ -504,19 +732,13 @@ class CullingApp(QMainWindow):
             )
 
     def _move_filmstrip_selection(self, direction):
-        count = self.filmstrip.count()
-        if count == 0:
+        neighbors = self._visible_neighbors(
+            self.filmstrip.currentRow(), direction, 1
+        )
+        if not neighbors:
             return None
-
-        row = self.filmstrip.currentRow()
-        candidate = row + direction
-        while 0 <= candidate < count:
-            item = self.filmstrip.item(candidate)
-            if not item.isHidden():
-                self.filmstrip.setCurrentItem(item)
-                return item
-            candidate += direction
-        return None
+        self.filmstrip.setCurrentItem(neighbors[0])
+        return neighbors[0]
 
     def is_rating_double_tap(self, path, rating, now):
         return (
@@ -585,6 +807,10 @@ class CullingApp(QMainWindow):
             self.controller.active_filters,
             self.controller.has_rated_images(),
         )
+        self._update_counts()
+
+    def _update_counts(self):
+        self.controls.filter_bar.update_counts(self.controller.rating_counts())
 
     def apply_filters(self):
         for index in range(self.filmstrip.count()):
@@ -596,6 +822,9 @@ class CullingApp(QMainWindow):
         current = self.filmstrip.currentItem()
         if current is None or current.isHidden():
             self.select_first_visible_item()
+        self._update_photo_info()
+        self.thumbnail_timer.start()
+        self._request_previews()
 
     def select_first_visible_item(self):
         for index in range(self.filmstrip.count()):
@@ -617,30 +846,22 @@ class CullingApp(QMainWindow):
             return
 
         had_ratings = self.controller.has_rated_images()
-        image_paths = list(self.controller.image_files)
         self.controller.clear_selections()
         self.reset_last_rating_tap()
         self._clear_held_rating_keys()
         self.pending_zoom_path = None
         self.update_filter_visuals()
+        self.apply_filters()
 
         if not had_ratings:
-            self.apply_filters()
             self.controls.status_label.setText("Nenhuma seleção para limpar.")
             self.log("ℹ️ Nenhuma foto estava classificada.")
             return
 
-        # Recarregar as miniaturas garante que nenhum selo de nota permaneça
-        # desenhado, inclusive quando a imagem original saiu do cache.
-        self.filmstrip.clear()
-        self.thumbnails_cache.clear()
-        self.previews_cache.clear()
-        self.preview_frame.clear()
-        self.preview_frame.setText("Carregando...")
-        self.image_worker.set_paths(image_paths)
-        self.progress.setVisible(False)
+        self._save_ratings()
+        self.filmstrip.viewport().update()
         self.controls.status_label.setText(
-            f"{len(image_paths)} fotos — seleções limpas."
+            f"{len(self.controller.image_files)} fotos — seleções limpas."
         )
         self.filmstrip.setFocus()
         self.log("🧹 Todas as classificações foram removidas.")
@@ -747,11 +968,39 @@ class CullingApp(QMainWindow):
         box.exec()
         return box.clickedButton() is export_button
 
+    def _run_in_background(self, function, message):
+        """Espera a função em outra thread, mantendo a janela respondendo."""
+        # Sem pai nem deleteLater: o Python é o único dono e a libera ao sair.
+        call = BackgroundCall(function)
+        self.background_call = call
+        dialog = QProgressDialog(message, None, 0, 0, self)
+        dialog.setWindowTitle("Preparando exportação")
+        dialog.setWindowModality(Qt.WindowModal)
+        dialog.setMinimumDuration(400)
+        self.centralWidget().setEnabled(False)
+        loop = QEventLoop(self)
+        call.finished.connect(loop.quit)
+        call.start()
+        try:
+            loop.exec()
+            call.wait()
+        finally:
+            dialog.close()
+            dialog.deleteLater()
+            self.centralWidget().setEnabled(True)
+            self.background_call = None
+        if call.error is not None:
+            raise call.error
+        return call.result
+
     def _ask_folder_date(self, selected_items, requested_name):
         ordered_paths = [
             path for path in self.controller.image_files if path in selected_items
         ]
-        creation_range = self.controller.folder_creation_date_range(ordered_paths)
+        creation_range = self._run_in_background(
+            lambda: self.controller.folder_creation_date_range(ordered_paths),
+            "Lendo as datas das fotos...",
+        )
         if creation_range is not None:
             oldest_date, newest_date = creation_range
             if oldest_date == newest_date:
@@ -831,11 +1080,18 @@ class CullingApp(QMainWindow):
             resize_value=self.settings.value("resize_value", 1920, type=int),
             use_quality=self.settings.value("use_quality", False, type=bool),
             quality_value=self.settings.value("quality_value", 95, type=int),
+            auto_exposure=self.controls.chk_auto_exposure.isChecked(),
+            exposure_strength=self.settings.value(
+                "exposure_strength", "normal", type=str
+            ),
         )
 
         self.controls.btn_export.setEnabled(False)
         self.controls.btn_clear_selections.setEnabled(False)
-        self.controls.btn_export.setText("⏳ CONVERTENDO PARA JPEG...")
+        self.controls.btn_cancel_export.setText("Cancelar exportação")
+        self.controls.btn_cancel_export.setEnabled(True)
+        self.controls.btn_cancel_export.show()
+        self.controls.btn_export.hide()
         self.progress.setRange(0, len(jobs))
         self.progress.setValue(0)
         self.progress.setVisible(True)
@@ -846,14 +1102,22 @@ class CullingApp(QMainWindow):
         self.export_worker.completed.connect(self.on_export_finished)
         self.export_worker.start()
 
+    def cancel_export(self):
+        if self.export_worker is None:
+            return
+        self.export_worker.request_cancel()
+        self.controls.btn_cancel_export.setEnabled(False)
+        self.controls.btn_cancel_export.setText("Finalizando os arquivos atuais...")
+
     def _reset_export_button(self):
         self.controls.btn_export.setEnabled(True)
         self.controls.btn_clear_selections.setEnabled(True)
-        self.controls.btn_export.setText("🚀 CONVERTER E EXPORTAR JPEG")
+        self.controls.btn_cancel_export.hide()
+        self.controls.btn_export.show()
 
     def _prepare_export_jobs(self, selected_items, destination_folder, policy):
         jobs = []
-        reserved = []
+        reserved_keys = set()
         ordered_paths = [
             path for path in self.controller.image_files if path in selected_items
         ]
@@ -862,9 +1126,9 @@ class CullingApp(QMainWindow):
             preferred = export_service.jpeg_destination(
                 source_path, destination_folder
             )
-            internal_collision = export_service.collision_key(preferred) in {
-                export_service.collision_key(path) for path in reserved
-            }
+            internal_collision = (
+                export_service.collision_key(preferred) in reserved_keys
+            )
             sidecar_exists = (
                 export_service.source_sidecar_path(source_path) is not None
                 and export_service.destination_sidecar_exists(preferred)
@@ -888,8 +1152,8 @@ class CullingApp(QMainWindow):
                 if action == "rename" or internal_collision:
                     destination = export_service.unique_destination(
                         preferred,
-                        reserved,
                         source_path=source_path,
+                        reserved_keys=reserved_keys,
                     )
 
             jobs.append(
@@ -899,7 +1163,7 @@ class CullingApp(QMainWindow):
                     rating=selected_items[source_path],
                 )
             )
-            reserved.append(destination)
+            reserved_keys.add(export_service.collision_key(destination))
         return jobs
 
     def _ask_collision(self, source_path, destination_path, internal_collision):
@@ -940,7 +1204,8 @@ class CullingApp(QMainWindow):
     def on_export_progress(self, completed, total, message):
         self.progress.setMaximum(total)
         self.progress.setValue(completed)
-        self.log(message)
+        if message:
+            self.log(message)
 
     def on_export_finished(self, summary):
         self._reset_export_button()

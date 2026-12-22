@@ -2,6 +2,7 @@ import datetime
 import json
 import os
 import subprocess
+from collections import Counter
 from pathlib import Path
 
 try:
@@ -19,14 +20,18 @@ WINDOWS_RESERVED_NAMES = {
     *(f"COM{number}" for number in range(1, 10)),
     *(f"LPT{number}" for number in range(1, 10)),
 }
-EXIF_CREATION_DATE_TAGS = (36867, 36868, 306)
+EXIF_IFD = 0x8769
+EXIF_CAPTURE_DATE_TAGS = (36867, 36868)  # DateTimeOriginal, DateTimeDigitized
+EXIF_MODIFIED_DATE_TAG = 306  # Editores a atualizam; só serve como reserva.
 
 
 class CullingController:
     """Application rules that do not depend on the main window widgets."""
 
-    def __init__(self):
+    def __init__(self, rating_store=None):
         self.selector = ImageSelector()
+        self.rating_store = rating_store
+        self._unsaved_ratings = {}
         self.image_files = []
         self.image_file_set = set()
         self.active_filters = set()
@@ -73,15 +78,23 @@ class CullingController:
         self.include_subfolders = bool(include_subfolders)
         self.selector.clear()
         self.active_filters.clear()
+        self._unsaved_ratings.clear()
+        if self.rating_store is not None:
+            for path, rating in self.rating_store.load(files).items():
+                self.selector.set_rating(path, rating)
         return list(files)
 
     def clear_images(self):
         self.image_files = []
         self.image_file_set = set()
-        self.clear_selections()
+        self.selector.clear()
+        self.active_filters.clear()
+        self._unsaved_ratings.clear()
         self.scan_warnings = []
 
     def clear_selections(self):
+        for path in self.selector.get_selected_items():
+            self._unsaved_ratings[path] = 0
         self.selector.clear()
         self.active_filters.clear()
 
@@ -93,6 +106,19 @@ class CullingController:
 
     def set_rating(self, path, rating):
         self.selector.set_rating(path, rating)
+        self._unsaved_ratings[path] = rating
+
+    def save_ratings(self):
+        """Grava as notas pendentes. Lança OSError e as mantém se falhar."""
+        if self.rating_store is None or not self._unsaved_ratings:
+            return
+        self.rating_store.save(self._unsaved_ratings)
+        self._unsaved_ratings.clear()
+
+    def rating_counts(self):
+        counts = Counter(self.selector.get_selected_items().values())
+        counts[0] = max(0, len(self.image_files) - sum(counts.values()))
+        return counts
 
     def toggle_filter(self, rating):
         if rating in self.active_filters:
@@ -244,10 +270,15 @@ class CullingController:
         try:
             with Image.open(path) as image:
                 exif = image.getexif()
-                for tag in EXIF_CREATION_DATE_TAGS:
-                    parsed_date = CullingController._parse_metadata_date(
-                        exif.get(tag)
-                    )
+                capture_ifd = exif.get_ifd(EXIF_IFD)
+                candidates = [
+                    source.get(tag)
+                    for source in (capture_ifd, exif)
+                    for tag in EXIF_CAPTURE_DATE_TAGS
+                ]
+                candidates.append(exif.get(EXIF_MODIFIED_DATE_TAG))
+                for value in candidates:
+                    parsed_date = CullingController._parse_metadata_date(value)
                     if parsed_date is not None:
                         return parsed_date
         except Exception:

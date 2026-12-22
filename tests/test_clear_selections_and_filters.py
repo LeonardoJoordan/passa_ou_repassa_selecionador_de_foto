@@ -1,6 +1,5 @@
 import os
 import unittest
-from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -63,30 +62,33 @@ class ClearSelectionsAndFiltersTests(unittest.TestCase):
         self.window.controller.active_filters.add(2)
         self.window.apply_filters()
 
-        with patch.object(self.window.image_worker, "set_paths") as set_paths:
-            self.window.clear_all_selections()
+        self.window.clear_all_selections()
 
         self.assertEqual(
             self.window.controller.selector.get_selected_items(),
             {},
         )
         self.assertEqual(self.window.controller.active_filters, set())
-        self.assertEqual(self.window.filmstrip.count(), 0)
+        self.assertEqual(self.window.filmstrip.count(), len(self.paths))
+        self.assertFalse(
+            any(
+                self.window.filmstrip.item(row).isHidden()
+                for row in range(len(self.paths))
+            )
+        )
         self.assertEqual(
             self.window.controls.filter_bar.main_button.text(),
             "Tudo",
         )
-        set_paths.assert_called_once_with(self.paths)
 
-    def test_clear_button_is_compact_centered_and_above_filters(self):
+    def test_clear_button_is_centered_next_to_filters(self):
         button = self.window.controls.btn_clear_selections
         layout = self.window.controls.layout()
 
         self.assertEqual(button.text(), "Limpar seleções")
-        self.assertEqual((button.width(), button.height()), (150, 22))
-        self.assertLess(
+        self.assertEqual(
             layout.indexOf(button),
-            layout.indexOf(self.window.controls.filter_bar),
+            layout.indexOf(self.window.controls.filter_bar) + 1,
         )
         self.assertTrue(
             layout.itemAt(layout.indexOf(button)).alignment() & Qt.AlignHCenter

@@ -161,15 +161,15 @@ class SettingsDialog(QDialog):
         lbl_title = QLabel("Otimização de Exportação")
         lbl_title.setObjectName("HeaderTitle")
 
-        lbl_subtitle = QLabel(
+        self.lbl_subtitle = QLabel(
             "Todos os arquivos serão convertidos para JPEG. "
             "Defina tamanho, qualidade e tratamento de colisões."
         )
-        lbl_subtitle.setObjectName("HeaderSubtitle")
-        lbl_subtitle.setWordWrap(True)
+        self.lbl_subtitle.setObjectName("HeaderSubtitle")
+        self.lbl_subtitle.setWordWrap(True)
 
         header_layout.addWidget(lbl_title)
-        header_layout.addWidget(lbl_subtitle)
+        header_layout.addWidget(self.lbl_subtitle)
         main_layout.addLayout(header_layout)
 
         line = QFrame()
@@ -230,6 +230,16 @@ class SettingsDialog(QDialog):
 
         main_layout.addLayout(row_quality)
 
+        row_exposure = QHBoxLayout()
+        self.combo_exposure = QComboBox()
+        self.combo_exposure.addItem("Leve", "light")
+        self.combo_exposure.addItem("Normal", "normal")
+        self.combo_exposure.addItem("Forte", "strong")
+        row_exposure.addWidget(QLabel("Intensidade da correção de exposição:"))
+        row_exposure.addStretch()
+        row_exposure.addWidget(self.combo_exposure)
+        main_layout.addLayout(row_exposure)
+
         row_collision = QHBoxLayout()
         collision_label = QLabel("Quando o arquivo JPEG já existir:")
         self.combo_collision = QComboBox()
@@ -269,6 +279,17 @@ class SettingsDialog(QDialog):
 
         # Carregar tudo
         self.load_settings()
+        self._fit_height_to_text()
+
+    def _fit_height_to_text(self):
+        """Reserva a altura do subtítulo, que quebra em mais de uma linha."""
+        for label in self.findChildren(QLabel):
+            label.ensurePolished()
+        self.setMinimumWidth(480)
+        margins = self.layout().contentsMargins()
+        width = 480 - margins.left() - margins.right()
+        self.lbl_subtitle.setMinimumHeight(self.lbl_subtitle.heightForWidth(width))
+        self.adjustSize()
 
     # --- LÓGICA DE INTERFACE ---
 
@@ -295,6 +316,11 @@ class SettingsDialog(QDialog):
         self.chk_quality.setChecked(has_quality)
         self.spin_quality.setValue(self.settings.value("quality_value", 75, type=int))
 
+        strength = self.settings.value("exposure_strength", "normal", type=str)
+        self.combo_exposure.setCurrentIndex(
+            max(0, self.combo_exposure.findData(strength))
+        )
+
         collision_policy = self.settings.value("collision_policy", "ask", type=str)
         collision_index = self.combo_collision.findData(collision_policy)
         self.combo_collision.setCurrentIndex(max(0, collision_index))
@@ -311,6 +337,7 @@ class SettingsDialog(QDialog):
         # 3. Qualidade
         self.settings.setValue("use_quality", self.chk_quality.isChecked())
         self.settings.setValue("quality_value", self.spin_quality.value())
+        self.settings.setValue("exposure_strength", self.combo_exposure.currentData())
         self.settings.setValue("collision_policy", self.combo_collision.currentData())
 
         self.accept()

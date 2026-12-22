@@ -1,8 +1,11 @@
-import os
 import math
+import os
+import threading
+import time
 
-from PySide6.QtCore import QThread, Signal, QObject, QSize, QMutex, QWaitCondition, Qt
-from PySide6.QtGui import QImageReader, QImage
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QObject, QSize, Qt, Signal, Slot
+from PySide6.QtGui import QImage, QImageIOHandler, QImageReader, QTransform
+
 from formats import RAW_EXTENSIONS
 
 try:
@@ -11,144 +14,223 @@ except ImportError:
     rawpy = None
 
 
+# LibRaw: 3 = 180°, 5 = 90° anti-horário, 6 = 90° horário.
+RAW_FLIP_DEGREES = {3: 180, 5: 270, 6: 90}
+
+
 class LoaderSignals(QObject):
     # Sinais para comunicar com a interface (Main Thread)
     thumbnail_loaded = Signal(str, QImage)
-    preview_loaded = Signal(str, QImage)
+    thumbnail_failed = Signal(str)
+    preview_loaded = Signal(str, QImage, int)  # caminho, imagem, limite em px
+    preview_failed = Signal(str)
     full_resolution_loaded = Signal(str, QImage)
     full_resolution_failed = Signal(str, str)
-    
-class ImageLoaderWorker(QThread):
-    def __init__(self):
+    job_finished = Signal(object)
+
+    def __init__(self, on_job_finished):
         super().__init__()
-        self.signals = LoaderSignals()
+        self._on_job_finished = on_job_finished
+        self.job_finished.connect(self._release_job)
+
+    @Slot(object)
+    def _release_job(self, job):
+        self._on_job_finished(job)
+
+
+class ImageLoaderWorker:
+    """Decodifica imagens em algumas threads, sempre pela maior prioridade.
+
+    Ordem: prévia atual, zoom, prévias vizinhas e miniaturas. Cada pedido
+    substitui o anterior do mesmo tipo, então navegar rápido não acumula fila.
+    A primeira thread nunca pega miniaturas, para a foto atual não esperar.
+    """
+
+    THUMB_SIZE = QSize(160, 120)
+
+    def __init__(self, thread_count=None):
+        self.signals = LoaderSignals(self._release_job)
+        self.thread_count = thread_count or max(2, min(4, os.cpu_count() or 1))
+        self.preview_limit = 720
+        self._condition = threading.Condition()
+        self._threads = []
+        self._running = False
+        self._previews = []
+        self._current_preview = None
+        self._thumbnails = []
+        self._zoom = None
+        self._active = set()
+        self._generation = 0  # Distingue pedidos de antes e depois de clear().
         self._raw_warning_shown = False
-        
-        # --- CONFIGURAÇÕES DE PERFORMANCE (O SEGREDO) ---
-        self.thumb_size = QSize(160, 120)  # Tamanho nativo EXIF comum
-        self.preview_size = QSize(720, 720) # Limite definido por você
-        
-        # Buffer (Janela Deslizante)
-        self.buffer_range = (50, 100) # (Atrás, Frente)
-        self.loaded_thumbs = set()   # Rastrea o que já carregamos para não repetir
-        
-        # Estado
-        self.all_paths = []
-        self.current_index = 0
-        self.running = True
-        self.needs_update = False
-        self.full_resolution_request = None
-        self.full_resolution_max_bytes = 256 * 1024 * 1024
-        
-        # Sincronização
-        self.mutex = QMutex()
-        self.condition = QWaitCondition()
 
-    def set_paths(self, paths):
-        """Recebe a lista bruta de arquivos ao abrir a pasta."""
-        self.mutex.lock()
-        self.all_paths = list(paths)
-        self.loaded_thumbs.clear()
-        self.current_index = 0
-        self.needs_update = True
-        self.condition.wakeOne()
-        self.mutex.unlock()
+    # --- CONTROLE (chamado pela interface) ---
 
-    def update_position(self, index):
-        """O Main avisa: 'O usuário pulou para a foto X'."""
-        self.mutex.lock()
-        self.current_index = index
-        self.needs_update = True
-        self.condition.wakeOne()
-        self.mutex.unlock()
+    def start(self):
+        self._running = True
+        self._threads = [
+            threading.Thread(
+                target=self._run,
+                args=(number > 0,),
+                name=f"image-loader-{number}",
+                daemon=True,
+            )
+            for number in range(self.thread_count)
+        ]
+        for thread in self._threads:
+            thread.start()
 
-    def set_max_preview_size(self, size: QSize):
-        """Define o novo limite máximo de tamanho para o preview."""
-        self.mutex.lock()
-        # Se o tamanho não mudou, não faz nada
-        if self.preview_size == size:
-            self.mutex.unlock()
+    def isRunning(self):
+        return any(thread.is_alive() for thread in self._threads)
+
+    def stop(self, timeout=5.0):
+        with self._condition:
+            self._running = False
+            self._condition.notify_all()
+        deadline = time.monotonic() + timeout
+        for thread in self._threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        return not self.isRunning()
+
+    def clear(self):
+        with self._condition:
+            self._previews = []
+            self._thumbnails = []
+            self._zoom = None
+            self._generation += 1
+
+    def set_preview_limit(self, limit):
+        with self._condition:
+            self.preview_limit = int(limit)
+
+    def request_previews(self, paths, current=None):
+        with self._condition:
+            self._previews = list(paths)
+            self._current_preview = current
+            self._condition.notify_all()
+
+    def request_thumbnails(self, paths):
+        with self._condition:
+            self._thumbnails = list(reversed(paths))  # pop() do fim é O(1)
+            self._condition.notify_all()
+
+    def request_full_resolution(self, path, max_bytes):
+        with self._condition:
+            self._zoom = (path, max(16 * 1024 * 1024, int(max_bytes)))
+            self._condition.notify_all()
+
+    # --- THREADS ---
+
+    def _next_job(self, allow_thumbnails):
+        """Escolhe o próximo trabalho. Exige o lock."""
+        if self._previews and self._previews[0] == self._current_preview:
+            job = self._next_preview()
+            if job:
+                return job
+        if self._zoom is not None:
+            path, max_bytes = self._zoom
+            self._zoom = None
+            return ("zoom", path, max_bytes, self._generation)
+        job = self._next_preview()
+        if job:
+            return job
+        while allow_thumbnails and self._thumbnails:
+            job = ("thumbnail", self._thumbnails.pop(), 0, self._generation)
+            if job not in self._active:
+                return job
+        return None
+
+    def _next_preview(self):
+        while self._previews:
+            path = self._previews.pop(0)
+            job = ("preview", path, self.preview_limit, self._generation)
+            if job not in self._active:
+                return job
+        return None
+
+    def _run(self, allow_thumbnails):
+        while True:
+            with self._condition:
+                job = None
+                while self._running:
+                    job = self._next_job(allow_thumbnails)
+                    if job is not None:
+                        break
+                    self._condition.wait()
+                if not self._running:
+                    return
+                self._active.add(job)
+            try:
+                self._process(*job[:3])
+            finally:
+                # Emitido depois do resultado: a interface libera o trabalho só
+                # quando já guardou a imagem, sem brecha para repetir o pedido.
+                self.signals.job_finished.emit(job)
+
+    def _release_job(self, job):
+        kind, path, limit, generation = job
+        with self._condition:
+            self._active.discard(job)
+            if generation != self._generation:
+                return
+            # Um pedido feito durante a decodificação já foi atendido por ela.
+            if kind == "thumbnail" and path in self._thumbnails:
+                self._thumbnails.remove(path)
+            elif (
+                kind == "preview"
+                and limit == self.preview_limit
+                and path in self._previews
+            ):
+                self._previews.remove(path)
+
+    def _process(self, kind, path, argument):
+        if kind == "zoom":
+            self._load_full_resolution(path, argument)
             return
 
-        self.preview_size = size
-        # Dispara uma atualização para recarregar o preview atual, se necessário
-        self.needs_update = True
-        self.condition.wakeOne()
-        self.mutex.unlock()
+        is_preview = kind == "preview"
+        size = QSize(argument, argument) if is_preview else self.THUMB_SIZE
+        try:
+            image = self._load_scaled(path, size)
+        except Exception as exc:
+            print(f"Erro ao ler {path}: {exc}")
+            image = None
 
-    def stop(self):
-        self.mutex.lock()
-        self.running = False
-        self.condition.wakeAll()
-        self.mutex.unlock()
-        return self.wait(5000)
+        failed = image is None or image.isNull()
+        if is_preview:
+            if failed:
+                self.signals.preview_failed.emit(path)
+            else:
+                self.signals.preview_loaded.emit(path, image, argument)
+        elif failed:
+            self.signals.thumbnail_failed.emit(path)
+        else:
+            self.signals.thumbnail_loaded.emit(path, image)
 
-    def request_full_resolution(self, path, max_bytes=None):
-        """Queue a full-resolution image without blocking the GUI thread."""
-        self.mutex.lock()
-        self.full_resolution_request = path
-        if max_bytes is not None:
-            self.full_resolution_max_bytes = max(16 * 1024 * 1024, int(max_bytes))
-        self.needs_update = True
-        self.condition.wakeOne()
-        self.mutex.unlock()
+    # --- DECODIFICAÇÃO ---
 
-    def run(self):
-        """O Loop Infinito Inteligente."""
-        while self.running:
-            self.mutex.lock()
-            
-            # Se não tem nada novo para fazer, dorme para economizar CPU
-            if not self.needs_update:
-                self.condition.wait(self.mutex)
-            
-            if not self.running:
-                self.mutex.unlock()
-                break
+    def _load_scaled(self, path, size):
+        if path.lower().endswith(RAW_EXTENSIONS):
+            image = self._load_raw_embedded(path, size)
+            if image is not None and not image.isNull():
+                return image
+        return self._read_scaled(QImageReader(path), size)
 
-            # Copia dados para trabalhar sem travar o mutex
-            index = self.current_index
-            paths = list(self.all_paths)
-            preview_size = QSize(self.preview_size)
-            full_request = self.full_resolution_request
-            full_max_bytes = self.full_resolution_max_bytes
-            self.full_resolution_request = None
-            self.needs_update = False
-            self.mutex.unlock()
+    def _read_scaled(self, reader, size):
+        """Reduz durante a decodificação, muito mais rápido que depois dela."""
+        reader.setAutoTransform(True)
+        original = reader.size()
+        if original.isValid():
+            swaps_sides = bool(
+                reader.transformation().value
+                & QImageIOHandler.Transformation.TransformationRotate90.value
+            )
+            # A redução é aplicada antes da rotação EXIF.
+            limit = size.transposed() if swaps_sides else size
+            reader.setScaledSize(self._fit(original, limit))
+        return reader.read()
 
-            if full_request:
-                self._load_full_resolution(full_request, full_max_bytes)
-
-            if not paths:
-                continue
-
-            # --- ESTRATÉGIA DE PRIORIDADE (ALGORITMO) ---
-            
-            # 1. Prioridade Máxima: O Preview da Imagem Atual (Para o usuário ver agora)
-            if 0 <= index < len(paths):
-                self._load_preview(paths[index], preview_size)
-
-            # 2. Prioridade Alta: O Preview da Próxima Imagem (Preload)
-            if index + 1 < len(paths):
-                self._load_preview(paths[index + 1], preview_size)
-
-            # 3. Prioridade Média: Thumbnails da Janela Deslizante
-            # Calcula a janela: [start ... index ... end]
-            start = max(0, index - self.buffer_range[0])
-            end = min(len(paths), index + self.buffer_range[1] + 1)
-
-            # Carrega thumbnails que faltam nessa janela
-            for i in range(start, end):
-                if not self.running: break
-                if self.needs_update: break # Usuário mudou rápido demais, aborta e recalcula!
-                
-                path = paths[i]
-                if path not in self.loaded_thumbs:
-                    self._load_thumbnail(path)
-                    self.loaded_thumbs.add(path)
-
-    def _extract_raw_preview(self, path):
-        """Usa o rawpy para extrair o JPEG embutido sem processar o RAW."""
+    def _load_raw_embedded(self, path, size):
+        """Usa o JPEG embutido no RAW, sem revelar o arquivo."""
         if rawpy is None:
             if not self._raw_warning_shown:
                 print("Aviso: rawpy não está instalado; arquivos RAW não terão preview dedicado.")
@@ -157,95 +239,54 @@ class ImageLoaderWorker(QThread):
 
         try:
             with rawpy.imread(path) as raw:
-                # Tenta extrair a thumbnail (geralmente é o preview Full HD embutido)
+                flip = raw.sizes.flip
                 thumb = raw.extract_thumb()
-            
-            # Converte os bytes extraídos direto para QImage
-            if thumb.format == rawpy.ThumbFormat.JPEG:
-                img = QImage.fromData(thumb.data)
-                return img
-            if thumb.format == rawpy.ThumbFormat.BITMAP:
-                height, width = thumb.data.shape[:2]
-                channels = 1 if len(thumb.data.shape) == 2 else thumb.data.shape[2]
-                image_format = (
-                    QImage.Format_Grayscale8 if channels == 1 else QImage.Format_RGB888
-                )
-                return QImage(
-                    thumb.data.data,
-                    width,
-                    height,
-                    int(thumb.data.strides[0]),
-                    image_format,
-                ).copy()
-            return None
-        except Exception as e:
-            print(f"Erro ao ler RAW {path}: {e}")
+        except Exception as exc:
+            print(f"Erro ao ler RAW {path}: {exc}")
             return None
 
-    def _load_preview(self, path, preview_size):
-        """Carrega a imagem 'grande' (Max 720px), suportando RAW e JPG."""
-        try:
-            img = None
-            # SE FOR RAW: Usa a técnica do Photo Mechanic (rawpy)
-            if path.lower().endswith(RAW_EXTENSIONS):
-                img = self._extract_raw_preview(path)
-                
-                # Se conseguiu ler o RAW, redimensiona para o tamanho de preview
-                if img and not img.isNull():
-                    new_size = self._calculate_aspect_ratio(img.size(), preview_size)
-                    img = img.scaled(new_size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                    self.signals.preview_loaded.emit(path, img)
-                    return # Sai da função, trabalho feito
+        rotated = False
+        if thumb.format == rawpy.ThumbFormat.JPEG:
+            data = QByteArray(thumb.data)
+            buffer = QBuffer(data)
+            buffer.open(QIODevice.ReadOnly)
+            reader = QImageReader(buffer, b"jpeg")
+            image = self._read_scaled(reader, size)
+            rotated = (
+                reader.transformation()
+                != QImageIOHandler.Transformation.TransformationNone
+            )
+        elif thumb.format == rawpy.ThumbFormat.BITMAP:
+            height, width = thumb.data.shape[:2]
+            image = QImage(
+                thumb.data.data,
+                width,
+                height,
+                int(thumb.data.strides[0]),
+                QImage.Format_Grayscale8 if thumb.data.ndim == 2 else QImage.Format_RGB888,
+            ).copy()
+        else:
+            return None
 
-            # SE FOR JPG/PNG (ou se o RAW falhou): Usa o método padrão rápido do Qt
-            reader = QImageReader(path)
-            orig_size = reader.size()
-            scaled_size = self._calculate_aspect_ratio(orig_size, preview_size)
-            reader.setScaledSize(scaled_size)
-            
-            # Auto-rotação para JPGs
-            reader.setAutoTransform(True)
+        if image.isNull():
+            return image
+        # Sem orientação no JPEG embutido, vale a do próprio RAW. Uma imagem já
+        # em pé com giro de 90° indica que a câmera a gravou girada.
+        already_upright = flip in (5, 6) and image.height() > image.width()
+        if not rotated and not already_upright and flip in RAW_FLIP_DEGREES:
+            image = image.transformed(QTransform().rotate(RAW_FLIP_DEGREES[flip]))
+        if image.width() > size.width() or image.height() > size.height():
+            image = image.scaled(size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        return image
 
-            img_data = reader.read()
-            if not img_data.isNull():
-                self.signals.preview_loaded.emit(path, img_data)
-                
-        except Exception as e:
-            print(f"Erro preview {path}: {e}")
-
-    def _load_thumbnail(self, path):
-        """Carrega a miniatura para a fita (Max 160px)."""
-        try:
-            img = None
-            # SE FOR RAW
-            if path.lower().endswith(RAW_EXTENSIONS):
-                img = self._extract_raw_preview(path)
-                
-                if img and not img.isNull():
-                    new_size = self._calculate_aspect_ratio(img.size(), self.thumb_size)
-                    # Usa FastTransformation para thumbnails (ganha performance)
-                    img = img.scaled(new_size, Qt.KeepAspectRatio, Qt.FastTransformation)
-                    self.signals.thumbnail_loaded.emit(path, img)
-                    return
-
-            # SE FOR JPG/PNG
-            reader = QImageReader(path)
-            reader.setAutoTransform(True)
-            orig_size = reader.size()
-            scaled_size = self._calculate_aspect_ratio(orig_size, self.thumb_size)
-            reader.setScaledSize(scaled_size)
-            
-            img_data = reader.read()
-            if not img_data.isNull():
-                self.signals.thumbnail_loaded.emit(path, img_data)
-        except Exception:
-            pass
-
-    def _calculate_aspect_ratio(self, current, maximum):
-        if current.isEmpty(): return maximum
-        w, h = current.width(), current.height()
-        ratio = min(1.0, maximum.width() / w, maximum.height() / h)
-        return QSize(int(w * ratio), int(h * ratio))
+    @staticmethod
+    def _fit(current, maximum):
+        """Tamanho proporcional dentro do limite, sem nunca ampliar."""
+        width, height = current.width(), current.height()
+        if width <= 0 or height <= 0:
+            return maximum
+        ratio = min(1.0, maximum.width() / width, maximum.height() / height)
+        return QSize(max(1, int(width * ratio)), max(1, int(height * ratio)))
 
     def _load_full_resolution(self, path, max_bytes):
         """Load the zoom image in this worker and cap its decoded memory."""
@@ -287,7 +328,7 @@ class ImageLoaderWorker(QThread):
 
     def _decode_raw_for_zoom(self, path, max_bytes):
         if rawpy is None:
-            return self._extract_raw_preview(path)
+            return None
 
         with rawpy.imread(path) as raw:
             estimated_bytes = raw.sizes.width * raw.sizes.height * 3

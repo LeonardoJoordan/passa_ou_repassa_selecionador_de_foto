@@ -141,6 +141,8 @@ def build_app() -> int:
         "--include-package=PIL",
         "--include-package=numpy",
         "--include-package=rawpy",
+        "--include-package=cv2",
+        f"--include-data-dir={base_dir / 'models'}=models",
         # Mantém os codecs disponíveis mesmo em ambientes Python mínimos.
         "--include-module=encodings",
         "--follow-imports",

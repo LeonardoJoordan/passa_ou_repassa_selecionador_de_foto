@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QSettings
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -121,22 +121,12 @@ class SessionRestoreTests(unittest.TestCase):
 
     def test_recursive_option_change_is_persisted(self):
         button = self.window.controls.btn_include_subfolders
-        original_size = button.size()
-        self.assertEqual(button.text(), "Incluir subpastas: desativado")
-        self.assertIn("#7f8c8d", button.styleSheet())
+        self.assertEqual(button.text(), "Incluir subpastas")
+        self.assertFalse(button.isChecked())
 
         button.setChecked(True)
 
         self.assertTrue(self.window.include_subfolders)
-        self.assertEqual(button.size(), original_size)
-        self.assertEqual(button.size().width(), 150)
-        self.assertEqual(button.size().height(), 22)
-        self.assertEqual(button.text(), "Incluir subpastas: ativado")
-        self.assertIn("#3d8b5f", button.styleSheet())
-        self.assertIn("font-size: 9px", button.styleSheet())
-        layout = self.window.controls.layout()
-        item = layout.itemAt(layout.indexOf(button))
-        self.assertTrue(item.alignment() & Qt.AlignHCenter)
         self.assertTrue(
             self.window.settings.value(
                 "include_subfolders",

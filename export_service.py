@@ -1,10 +1,16 @@
+import functools
 import os
 import shutil
 import subprocess
 import tempfile
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
+from xml.dom import XMLNS_NAMESPACE, minidom
+from xml.parsers.expat import ExpatError
+
+import numpy
+
+import auto_exposure
 
 try:
     from PIL import Image, ImageCms, ImageOps
@@ -26,10 +32,12 @@ RDF_NS = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 XMP_NS = "http://ns.adobe.com/xap/1.0/"
 MICROSOFT_PHOTO_NS = "http://ns.microsoft.com/photo/1.0/"
 
-ET.register_namespace("x", XMP_META_NS)
-ET.register_namespace("rdf", RDF_NS)
-ET.register_namespace("xmp", XMP_NS)
-ET.register_namespace("MicrosoftPhoto", MICROSOFT_PHOTO_NS)
+# O ExifTool grava este namespace sem a barra final; o Windows, com ela.
+MICROSOFT_PHOTO_EXIFTOOL_NS = MICROSOFT_PHOTO_NS.rstrip("/")
+EMPTY_XMP = (
+    f'<x:xmpmeta xmlns:x="{XMP_META_NS}"><rdf:RDF xmlns:rdf="{RDF_NS}"/></x:xmpmeta>'
+).encode()
+JPEG_XMP_MAX_BYTES = 65504  # Limite de um segmento APP1.
 
 
 @dataclass(frozen=True)
@@ -38,6 +46,8 @@ class ExportOptions:
     resize_value: int = 1920
     use_quality: bool = False
     quality_value: int = 95
+    auto_exposure: bool = False
+    exposure_strength: str = "normal"
 
     @property
     def jpeg_quality(self):
@@ -104,9 +114,16 @@ def jpeg_destination(source_path, destination_folder):
     return str(Path(destination_folder) / f"{stem}.jpeg")
 
 
-def unique_destination(preferred_path, reserved_paths=(), source_path=None):
+def unique_destination(
+    preferred_path, reserved_paths=(), source_path=None, reserved_keys=None
+):
+    """reserved_keys aceita um conjunto pronto de collision_key()."""
     preferred = Path(preferred_path)
-    reserved = {_collision_key(path) for path in reserved_paths}
+    reserved = (
+        reserved_keys
+        if reserved_keys is not None
+        else {_collision_key(path) for path in reserved_paths}
+    )
     candidate = preferred
     suffix = 2
     while (
@@ -151,7 +168,20 @@ def _collision_key(path):
     return os.path.abspath(os.fspath(path)).casefold()
 
 
-def export_job(job, options):
+def measure_light(source_path):
+    """Mede a luz de uma foto; RAW não participa da correção automática."""
+    if source_path.lower().endswith(RAW_EXTENSIONS):
+        return None
+    with Image.open(source_path) as opened:
+        # O JPEG já pode ser lido reduzido, muito mais rápido.
+        size = auto_exposure.ANALYSIS_SIZE
+        opened.draft("RGB", (size, size))
+        return auto_exposure.measure(
+            _flatten_to_rgb(ImageOps.exif_transpose(opened))
+        )
+
+
+def export_job(job, options, correction=None):
     source = Path(job.source_path)
     destination = Path(job.destination_path)
     warnings = []
@@ -163,9 +193,9 @@ def export_job(job, options):
     if source.suffix.lower() in RAW_EXTENSIONS and rawpy is None:
         return ExportResult(job, False, error="rawpy não está disponível para converter o arquivo RAW.")
 
-    destination.parent.mkdir(parents=True, exist_ok=True)
     temp_path = None
     try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
         file_handle, temp_path = tempfile.mkstemp(
             prefix=f".{destination.stem}.",
             suffix=".tmp.jpeg",
@@ -174,7 +204,7 @@ def export_job(job, options):
         os.close(file_handle)
 
         fallback_metadata = _convert_source_to_jpeg(
-            source, Path(temp_path), options, job.rating
+            source, Path(temp_path), options, job.rating, correction
         )
         metadata_warning = _copy_embedded_metadata(
             source, Path(temp_path), job.rating, fallback_metadata
@@ -204,7 +234,7 @@ def export_job(job, options):
                 pass
 
 
-def _convert_source_to_jpeg(source, destination, options, rating):
+def _convert_source_to_jpeg(source, destination, options, rating, correction=None):
     if source.suffix.lower() in RAW_EXTENSIONS:
         image = _open_raw(source)
         original_info = {}
@@ -227,6 +257,8 @@ def _convert_source_to_jpeg(source, destination, options, rating):
         exif[18246] = rating_value
         exif[18249] = RATING_PERCENT[rating_value]
     exif[274] = 1
+    if correction:
+        image = _correct_light(image, correction)
 
     save_options = {
         "format": "JPEG",
@@ -238,7 +270,7 @@ def _convert_source_to_jpeg(source, destination, options, rating):
     if icc_profile:
         save_options["icc_profile"] = icc_profile
 
-    xmp = original_info.get("xmp")
+    xmp, xmp_warning = _xmp_for_jpeg(original_info.get("xmp"), rating_value)
     if xmp:
         save_options["xmp"] = xmp
 
@@ -247,7 +279,14 @@ def _convert_source_to_jpeg(source, destination, options, rating):
         "had_exif": bool(exif),
         "had_icc": bool(icc_profile),
         "had_xmp": bool(xmp),
+        "xmp_warning": xmp_warning,
     }
+
+
+def _correct_light(image, correction):
+    pixels = numpy.asarray(image.convert("RGB"))
+    corrected = Image.fromarray(auto_exposure.apply(pixels, correction))
+    return corrected if image.mode == "RGB" else corrected.convert(image.mode)
 
 
 def _open_raw(path):
@@ -273,6 +312,7 @@ def _flatten_to_rgb(image):
     return image
 
 
+@functools.lru_cache(maxsize=1)
 def _srgb_profile_bytes():
     if ImageCms is None:
         return None
@@ -290,7 +330,7 @@ def _copy_embedded_metadata(source, destination, rating, fallback_metadata):
             return "ExifTool não encontrado; metadados completos do RAW não puderam ser incorporados."
         if not fallback_metadata["had_exif"]:
             return "A origem não forneceu metadados EXIF legíveis."
-        return ""
+        return fallback_metadata["xmp_warning"]
 
     value = _normalize_rating(rating)
     command = [
@@ -392,35 +432,80 @@ def _write_sidecar_rating(path, rating):
             return f"O sidecar foi copiado, mas sua classificação não pôde ser atualizada: {exc}"
 
     try:
-        tree = ET.parse(path)
-        root = tree.getroot()
-        description = _find_or_create_rdf_description(root)
-        description.set(f"{{{XMP_NS}}}Rating", str(value))
-        description.set(
-            f"{{{MICROSOFT_PHOTO_NS}}}Rating",
-            str(RATING_PERCENT.get(value, 0)),
-        )
-        tree.write(path, encoding="utf-8", xml_declaration=True)
+        path.write_bytes(_set_xmp_rating(path.read_bytes(), value))
         return ""
-    except (ET.ParseError, OSError) as exc:
+    except (ExpatError, OSError, ValueError) as exc:
         return f"O sidecar foi copiado, mas sua classificação não pôde ser atualizada: {exc}"
 
 
-def _find_or_create_rdf_description(root):
-    if root.tag == f"{{{RDF_NS}}}RDF":
+def _xmp_for_jpeg(xmp, value):
+    """Retorna o XMP com a mesma nota gravada no EXIF e um eventual aviso."""
+    if isinstance(xmp, str):
+        xmp = xmp.encode("utf-8")
+    warning = ""
+    if value:
+        try:
+            xmp = _set_xmp_rating(xmp or EMPTY_XMP, value)
+        except (ExpatError, ValueError):
+            # Manter o XMP ilegível poderia contradizer a nota escolhida.
+            xmp = _set_xmp_rating(EMPTY_XMP, value)
+            warning = "O XMP da origem estava ilegível e foi substituído pela classificação."
+    if xmp and len(xmp) > JPEG_XMP_MAX_BYTES:
+        xmp = _set_xmp_rating(EMPTY_XMP, value) if value else None
+        warning = "O XMP da origem é grande demais para um JPEG e não foi copiado."
+    return xmp, warning
+
+
+def _set_xmp_rating(data, value):
+    """Troca a classificação de um XMP, preservando os demais campos."""
+    document = minidom.parseString(data.strip(b"\x00 \t\r\n"))
+    root = document.documentElement
+    for namespace in (XMP_NS, MICROSOFT_PHOTO_NS, MICROSOFT_PHOTO_EXIFTOOL_NS):
+        # A nota pode ser atributo ou elemento, em qualquer rdf:Description.
+        for element in root.getElementsByTagNameNS(namespace, "Rating"):
+            element.parentNode.removeChild(element)
+        for element in root.getElementsByTagNameNS(RDF_NS, "Description"):
+            if element.hasAttributeNS(namespace, "Rating"):
+                element.removeAttributeNS(namespace, "Rating")
+
+    description = _find_or_create_rdf_description(document)
+    # Mantém a variante já usada, para não invalidar outros campos dela.
+    declared = MICROSOFT_PHOTO_EXIFTOOL_NS.encode()
+    uses_exiftool_variant = any(
+        quote + declared + quote in data for quote in (b"'", b'"')
+    )
+    microsoft_ns = (
+        MICROSOFT_PHOTO_EXIFTOOL_NS if uses_exiftool_variant else MICROSOFT_PHOTO_NS
+    )
+    fields = (
+        ("xmp", XMP_NS, value),
+        ("MicrosoftPhoto", microsoft_ns, RATING_PERCENT[value]),
+    )
+    for prefix, namespace, rating in fields:
+        description.setAttributeNS(XMLNS_NAMESPACE, f"xmlns:{prefix}", namespace)
+        description.setAttributeNS(namespace, f"{prefix}:Rating", str(rating))
+    return "".join(node.toxml() for node in document.childNodes).encode("utf-8")
+
+
+def _find_or_create_rdf_description(document):
+    root = document.documentElement
+    if root.namespaceURI == RDF_NS and root.localName == "RDF":
         rdf = root
     else:
-        rdf = root.find(f".//{{{RDF_NS}}}RDF")
+        rdf = next(iter(root.getElementsByTagNameNS(RDF_NS, "RDF")), None)
         if rdf is None:
-            rdf = ET.SubElement(root, f"{{{RDF_NS}}}RDF")
+            rdf = document.createElementNS(RDF_NS, "rdf:RDF")
+            rdf.setAttributeNS(XMLNS_NAMESPACE, "xmlns:rdf", RDF_NS)
+            root.appendChild(rdf)
 
-    description = rdf.find(f"{{{RDF_NS}}}Description")
-    if description is None:
-        description = ET.SubElement(
-            rdf,
-            f"{{{RDF_NS}}}Description",
-            {f"{{{RDF_NS}}}about": ""},
-        )
+    for child in rdf.childNodes:
+        if child.namespaceURI == RDF_NS and child.localName == "Description":
+            return child
+
+    description = document.createElementNS(RDF_NS, "rdf:Description")
+    description.setAttributeNS(XMLNS_NAMESPACE, "xmlns:rdf", RDF_NS)
+    description.setAttributeNS(RDF_NS, "rdf:about", "")
+    rdf.appendChild(description)
     return description
 
 

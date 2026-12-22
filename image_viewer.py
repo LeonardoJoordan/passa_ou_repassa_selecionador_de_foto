@@ -1,4 +1,4 @@
-from PySide6.QtWidgets import QGraphicsView, QGraphicsScene, QGraphicsPixmapItem, QFrame, QPushButton
+from PySide6.QtWidgets import QGraphicsView, QGraphicsScene, QGraphicsPixmapItem, QFrame, QLabel, QPushButton
 from PySide6.QtCore import Qt, QRectF, Signal, QObject
 from PySide6.QtGui import QPixmap, QPainter, QWheelEvent, QCursor, QColor, QFont
 
@@ -76,6 +76,17 @@ class ZoomablePreview(QGraphicsView):
         self.btn_plus.clicked.connect(self.zoom_in)
         self.btn_minus.clicked.connect(self.zoom_out)
 
+        # Nota e posição da foto atual
+        self.info_label = QLabel(self)
+        self.info_label.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.info_label.setStyleSheet(
+            "background-color: rgba(0, 0, 0, 170); color: white; border: none;"
+            "border-radius: 4px; padding: 5px 10px; font-size: 13px; font-weight: bold;"
+        )
+        self.info_label.move(10, 10)
+        self.info_label.hide()
+        self.corner_widget = None
+
         # Começam invisíveis
         self.btn_plus.hide()
         self.btn_minus.hide()
@@ -94,6 +105,22 @@ class ZoomablePreview(QGraphicsView):
         # Garante que botões sumam ao trocar de foto
         self.btn_plus.hide()
         self.btn_minus.hide()
+
+    def setCornerWidget(self, widget):
+        """Mantém um widget sobre o canto superior direito da foto."""
+        widget.setParent(self)
+        self.corner_widget = widget
+        self.place_corner_widget()
+
+    def place_corner_widget(self):
+        if self.corner_widget is not None:
+            self.corner_widget.adjustSize()
+            self.corner_widget.move(self.width() - self.corner_widget.width() - 10, 10)
+
+    def setInfo(self, text):
+        self.info_label.setText(text)
+        self.info_label.adjustSize()
+        self.info_label.setVisible(bool(text))
 
     def clear(self):
         self._is_zoomed = False
@@ -152,6 +179,7 @@ class ZoomablePreview(QGraphicsView):
         
         self.btn_plus.move(x_pos, y_pos_plus)
         self.btn_minus.move(x_pos, y_pos_minus)
+        self.place_corner_widget()
 
     def start_zoom_mode(self, full_res_pixmap):
         self._is_zoomed = True

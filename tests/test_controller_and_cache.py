@@ -138,6 +138,24 @@ class ControllerAndCacheTests(unittest.TestCase):
             (datetime.date(2026, 7, 18), datetime.date(2026, 7, 20)),
         )
 
+    def test_capture_date_wins_over_later_edit_date(self):
+        with TemporaryDirectory() as temporary:
+            path = Path(temporary) / "edited.jpg"
+            exif = Image.Exif()
+            exif[306] = "2026:12:01 10:00:00"
+            Image.new("RGB", (1, 1)).save(path, exif=exif)
+            self.assertEqual(
+                CullingController.file_creation_date(path),
+                datetime.date(2026, 12, 1),
+            )
+
+            exif.get_ifd(0x8769)[36867] = "2026:07:18 10:00:00"
+            Image.new("RGB", (1, 1)).save(path, exif=exif)
+            self.assertEqual(
+                CullingController.file_creation_date(path),
+                datetime.date(2026, 7, 18),
+            )
+
     def test_missing_creation_metadata_does_not_treat_unix_ctime_as_creation(self):
         with TemporaryDirectory() as temporary:
             image_path = Path(temporary) / "without-exif.jpg"
